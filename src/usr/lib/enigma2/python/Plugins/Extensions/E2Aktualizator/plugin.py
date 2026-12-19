@@ -34,6 +34,7 @@ cfg.picon_size = ConfigSelection(default="220x132-190x102", choices=list(core.PI
 cfg.picon_style = ConfigSelection(default="light.on.transparent", choices=list(core.PICON_STYLES))
 cfg.picon_clean = ConfigYesNo(default=False)
 cfg.picony_po_liscie = ConfigYesNo(default=True)
+cfg.oscam_port = ConfigSelection(default="83", choices=[("83", "83"), ("8888", "8888"), ("8080", "8080"), ("16002", "16002")])
 cfg.extmenu = ConfigYesNo(default=True)
 
 FHD = getDesktop(0).size().width() >= 1920
@@ -52,7 +53,7 @@ INFO = {
 	"lista": "Pobiera najnowsze pliki list ze strony enigma2.hswg.pl (Bzyk83). Wybierasz konfigurację satelitów; obecne bukiety trafiają do kopii zapasowej.",
 	"picony": "Pobiera aktualny pakiet SRP z picons/picons i kopiuje tylko pikony kanałów z Twoich bukietów.",
 	"skorka": "Instaluje najnowszy pakiet .ipk skórki TvSat z GitHub Baniak88/enigma2-skin i może ją od razu włączyć.",
-	"oscam": "Instaluje OSCam Stability instalatorem z Baniak88/oscam-stabilny (z kontrolą SHA256). Aktualizuje istniejącą instalację.",
+	"oscam": "Pełna instalacja OSCam Stability (Baniak88/oscam-stabilny, SHA256): konfiguracja /etc/tuxbox/config, WebIF, wybór softcamu i uruchomienie. Przy działającej instalacji – diagnoza i naprawa.",
 	"wszystko": "Lista kanałów (zapisana konfiguracja) → pikony → skórka TvSat → OSCam, na końcu restart GUI.",
 	"ustawienia": "Katalog, rozmiar i styl pikon, czyszczenie starych pikon, pozycja w menu rozszerzeń.",
 	"wtyczka": "Porównuje wersję z repozytorium GitHub Baniak88/enigma2plugin.",
@@ -377,30 +378,42 @@ class E2Aktualizator(Screen):
 
 	def _oscamChecked(self, st):
 		self.setStatus("")
+		port = int(cfg.oscam_port.value)
 		if not st["installed"]:
 			if st["error"]:
 				return self.notify("OSCam Stability: %s\n(architektura %s)" % (st["error"], st["arch"]), error=True)
-			return self.ask("Zainstalować OSCam Stability %s (%s)?\n\nInstalator sprawdzi SHA256, zrobi kopię konfiguracji i NIE przełączy obecnego softcamu." % (
-				st["plan"]["version"], st["arch"]), lambda a: self._oscamRun(a, core.oscam_install_cmd()))
-		if st["error"] or not st["plan"]:
-			return self.notify("OSCam Stability %s jest zainstalowany.\nAktualizacja niedostępna: %s" % (st["installed"], st["error"]))
+			return self.ask("Zainstalować OSCam Stability %s (%s)?\n\n• instalacja z kontrolą SHA256 i kopią konfiguracji\n• konfiguracja w /etc/tuxbox/config (istniejąca zostaje bez zmian)\n• WebIF na porcie %d\n• OSCam Stability jako aktywny softcam i uruchomienie" % (
+				st["plan"]["version"], st["arch"], port), lambda a: self._oscamRun(a, core.oscam_install_cmd(port)))
 		plan = st["plan"]
-		if core.version_tuple(plan["version"]) <= core.version_tuple(st["installed"]):
-			return self.notify("OSCam Stability %s jest aktualny." % st["installed"])
-		self.ask("Zaktualizować OSCam Stability %s → %s?\nKonfiguracja zostanie skopiowana do /root/oscam-stability-backup." % (
-			st["installed"], plan["version"]), lambda a: self._oscamRun(a, core.oscam_update_cmd(plan)))
+		if plan and core.version_tuple(plan["version"]) > core.version_tuple(st["installed"]):
+			return self.ask("Zaktualizować OSCam Stability %s → %s?\nKonfiguracja zostanie skopiowana do /root/oscam-stability-backup, potem OSCam zostanie uruchomiony." % (
+				st["installed"], plan["version"]), lambda a: self._oscamRun(a, core.oscam_update_cmd(plan, port)))
+		self._oscamHealth(offerFix=True)
 
 	def _oscamRun(self, answer, cmd):
 		if not answer:
 			return self.nextStep()
-		self.session.openWithCallback(lambda *a: self._oscamDone(), Console, title="OSCam Stability", cmdlist=[cmd])
+		self.session.openWithCallback(lambda *a: self._oscamHealth(offerFix=False), Console, title="OSCam Stability", cmdlist=[cmd])
 
-	def _oscamDone(self):
+	def _oscamHealth(self, offerFix):
 		version = core.opkg_installed_version(core.OSCAM_PKG)
-		if version:
-			self.notify("OSCam Stability %s zainstalowany.\nWybierz go w Menu → Softcam / CI → Softcam (oscam-stability)." % version)
-		else:
-			self.notify("OSCam Stability nie został zainstalowany – sprawdź komunikaty w konsoli.", error=True)
+		if not version:
+			return self.notify("OSCam Stability nie został zainstalowany – sprawdź komunikaty w konsoli.", error=True)
+		h = core.oscam_health()
+		if not h["problems"]:
+			return self.notify("OSCam Stability %s działa.\nKonfiguracja: %s\nWebIF: http://IP_DEKODERA:%s\n(bez hasła, tylko z sieci lokalnej – hasło ustawisz w WebIF → Config → WebIf)\nCzytniki dodaj w WebIF → Readers." % (
+				version, h["config"], h["port"]))
+		problems = "\n".join("• " + x for x in h["problems"])
+		if offerFix:
+			return self.ask("OSCam Stability %s – problemy:\n%s\n\nNaprawić? Utworzę brakującą konfigurację (WebIF port %s), ustawię OSCam Stability jako softcam i uruchomię go. Istniejących plików nie nadpisuję." % (
+				version, problems, cfg.oscam_port.value), self._oscamFix)
+		self.notify("OSCam Stability %s – nadal problemy:\n%s\n\nSzczegóły były w oknie konsoli (log: /tmp/oscam.log)." % (version, problems), error=True)
+
+	def _oscamFix(self, answer):
+		if not answer:
+			return self.nextStep()
+		self.session.openWithCallback(lambda *a: self._oscamHealth(offerFix=False), Console, title="OSCam Stability – naprawa",
+			cmdlist=[core.oscam_fix_cmd(int(cfg.oscam_port.value))])
 
 	# ------------------------------------------------------------------ samoaktualizacja
 	def do_wtyczka(self):
@@ -445,6 +458,7 @@ class E2AktSettings(ConfigListScreen, Screen):
 			getConfigListEntry("Styl pikon", cfg.picon_style),
 			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean),
 			getConfigListEntry("Proponuj pikony po zmianie listy", cfg.picony_po_liscie),
+			getConfigListEntry("Port WebIF OSCam (nowa konfiguracja)", cfg.oscam_port),
 			getConfigListEntry("Pokaż w menu rozszerzeń (BLUE)", cfg.extmenu),
 		]
 		ConfigListScreen.__init__(self, entries, session=session)

@@ -21,7 +21,7 @@ import time
 import zipfile
 from urllib.request import Request, urlopen
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
 
 E2_DIR = "/etc/enigma2"
@@ -42,6 +42,9 @@ SKIN_FILE = "TvSat/skin.xml"
 OSCAM_PKG = "enigma2-softcams-oscam-stability"
 OSCAM_REPO = "Baniak88/oscam-stabilny"
 OSCAM_INSTALL_URL = "https://raw.githubusercontent.com/Baniak88/oscam-stabilny/main/install.sh"
+OSCAM_FIX_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "oscam-napraw.sh")
+OSCAM_SERVICE = "/etc/init.d/softcam.oscam-stability"
+OSCAM_CONFIG_CANDIDATES = ("/etc/tuxbox/config", "/etc/tuxbox/config/oscam*", "/etc/oscam", "/var/tuxbox/config", "/var/tuxbox/config/oscam*")
 
 PLUGIN_PKG = "enigma2-plugin-extensions-e2aktualizator"
 PLUGIN_RAW = "https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/"
@@ -720,12 +723,92 @@ def oscam_status(arch=None):
 	return result
 
 
-def oscam_install_cmd():
-	return ("wget -T 90 -O /tmp/oscam-install.sh '%s' && sh /tmp/oscam-install.sh; RC=$?; rm -f /tmp/oscam-install.sh; exit $RC"
-		% OSCAM_INSTALL_URL)
+def oscam_fix_cmd(port=83):
+	"""Konfiguracja (jeśli brak), wybór softcamu, start i diagnoza – skrypt dołączony do wtyczki."""
+	return "sh '%s' %d" % (OSCAM_FIX_SCRIPT, int(port))
 
 
-def oscam_update_cmd(plan):
+def oscam_install_cmd(port=83):
+	"""Pełna instalacja: oryginalny install.sh, a potem konfiguracja + uruchomienie."""
+	return "\n".join([
+		"wget -T 90 -O /tmp/oscam-install.sh '%s' || { echo 'Nie udalo sie pobrac install.sh'; exit 1; }" % OSCAM_INSTALL_URL,
+		"sh /tmp/oscam-install.sh",
+		"rm -f /tmp/oscam-install.sh",
+		"if [ -x %s ]; then echo; %s; else echo 'OSCam Stability nie zostal zainstalowany.'; exit 1; fi" % (OSCAM_SERVICE, oscam_fix_cmd(port)),
+	])
+
+
+def _oscam_httpport(conf):
+	try:
+		with open(conf, encoding="utf-8", errors="ignore") as f:
+			text = f.read()
+	except OSError:
+		return None
+	ports = re.findall(r"^\s*httpport\s*=\s*\+?(\d+)", text, re.M | re.I)
+	return int(ports[-1]) if ports else None
+
+
+def _listening_ports(root=""):
+	ports = set()
+	for name in ("proc/net/tcp", "proc/net/tcp6"):
+		try:
+			with open(os.path.join(root or "/", name)) as f:
+				next(f, None)
+				for line in f:
+					parts = line.split()
+					if len(parts) > 3 and parts[3] == "0A":
+						ports.add(int(parts[1].rsplit(":", 1)[1], 16))
+		except (OSError, ValueError):
+			pass
+	return ports
+
+
+def oscam_health(root=""):
+	"""Stan OSCam Stability: konfiguracja, proces, wybór softcamu i port WebIF."""
+	def p(path):
+		return os.path.join(root, path.lstrip("/")) if root else path
+	config = None
+	try:
+		with open(p("/etc/oscam-stability.configdir")) as f:
+			config = f.readline().strip() or None
+	except OSError:
+		for pattern in OSCAM_CONFIG_CANDIDATES:
+			found = [d for d in sorted(glob.glob(p(pattern))) if os.path.isfile(os.path.join(d, "oscam.conf"))]
+			if found:
+				config = found[0][len(root):] if root else found[0]
+				break
+	conf = bool(config) and os.path.isfile(p(os.path.join(config, "oscam.conf")))
+	running = False
+	try:
+		with open(p("/var/run/oscam-stability/oscam.pid")) as f:
+			pid = f.read().strip()
+		running = pid.isdigit() and os.readlink(p("/proc/%s/exe" % pid)).startswith("/usr/lib/oscam-stability/")
+	except OSError:
+		pass
+	try:
+		selected = os.readlink(p("/etc/init.d/softcam")).endswith("softcam.oscam-stability")
+	except OSError:
+		selected = False
+	port = _oscam_httpport(p(os.path.join(config, "oscam.conf"))) if conf else None
+	port_open = bool(port) and port in _listening_ports(root)
+	problems = []
+	if not config or not os.path.isdir(p(config)):
+		problems.append("Brakuje katalogu /etc/tuxbox/config/")
+	if not conf:
+		problems.append("Brakuje oscam.conf")
+	if not selected:
+		problems.append("OSCam Stability nie jest wybrany jako softcam")
+	if not running:
+		problems.append("OSCam nie pracuje")
+	if conf and not port:
+		problems.append("WebIF wyłączony (brak httpport)")
+	elif port and not port_open:
+		problems.append("Port %d jest zamknięty" % port)
+	return {"config": config, "conf": conf, "running": running, "selected": selected,
+		"port": port, "port_open": port_open, "problems": problems}
+
+
+def oscam_update_cmd(plan, port=83):
 	"""Aktualizacja już zainstalowanego OSCam Stability: SHA256 + kopia konfiguracji + opkg."""
 	tmp = "/tmp/" + plan["asset"]
 	return "\n".join([
@@ -738,6 +821,8 @@ def oscam_update_cmd(plan):
 		"for d in /etc/tuxbox/config /etc/tuxbox/config/oscam* /etc/oscam; do if [ -f \"$d/oscam.conf\" ]; then tar -czf \"/root/oscam-stability-backup/config$(echo $d | tr / _)-$(date +%Y%m%d-%H%M%S).tar.gz\" -C / \"${d#/}\"; echo \"Kopia konfiguracji: $d\"; fi; done",
 		"opkg install %s" % tmp,
 		"rm -f %s %s.sha256" % (tmp, tmp),
+		"echo",
+		oscam_fix_cmd(port),
 	])
 
 

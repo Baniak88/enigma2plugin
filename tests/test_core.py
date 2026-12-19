@@ -270,11 +270,48 @@ class Oscam(unittest.TestCase):
 
 	def test_update_script_is_valid_shell(self):
 		plan = core.parse_oscam_installer(self.script, "armv7l")
+		self.assertIn(core.oscam_fix_cmd(83), core.oscam_install_cmd(83))
+		self.assertTrue(core.oscam_update_cmd(plan, 8888).endswith(core.oscam_fix_cmd(8888)))
+		self.assertTrue(os.path.isfile(core.OSCAM_FIX_SCRIPT))
+		self.assertEqual(os.system("sh -n '%s'" % core.OSCAM_FIX_SCRIPT), 0)
 		for cmd in (core.oscam_update_cmd(plan), core.oscam_install_cmd(), core.opkg_install_cmd("https://x/y.ipk", "y.ipk", True)):
 			path = os.path.join(tempfile.gettempdir(), "e2akt-sh-test.sh")
 			with open(path, "w") as f:
 				f.write(cmd)
 			self.assertEqual(os.system("sh -n " + path), 0, cmd)
+
+
+class OscamHealth(unittest.TestCase):
+	def setUp(self):
+		self.root = tempfile.mkdtemp()
+
+	def tearDown(self):
+		shutil.rmtree(self.root)
+
+	def put(self, path, text):
+		full = os.path.join(self.root, path.lstrip("/"))
+		os.makedirs(os.path.dirname(full), exist_ok=True)
+		with open(full, "w") as f:
+			f.write(text)
+
+	def test_fresh_install_without_config(self):
+		h = core.oscam_health(self.root)
+		self.assertEqual(h["problems"], ["Brakuje katalogu /etc/tuxbox/config/", "Brakuje oscam.conf",
+			"OSCam Stability nie jest wybrany jako softcam", "OSCam nie pracuje"])
+
+	def test_configured_and_listening(self):
+		self.put("/etc/tuxbox/config/oscam.conf", "[webif]\nhttpport = 83\n")
+		self.put("/proc/net/tcp", "  sl  local_address rem_address   st\n   0: 00000000:0053 00000000:0000 0A 0\n")
+		self.put("/var/run/oscam-stability/oscam.pid", "1234\n")
+		os.makedirs(os.path.join(self.root, "proc/1234"))
+		os.symlink("/usr/lib/oscam-stability/oscam-arm", os.path.join(self.root, "proc/1234/exe"))
+		os.makedirs(os.path.join(self.root, "etc/init.d"))
+		os.symlink("softcam.oscam-stability", os.path.join(self.root, "etc/init.d/softcam"))
+		h = core.oscam_health(self.root)
+		self.assertEqual(h["problems"], [])
+		self.assertEqual((h["config"], h["port"]), ("/etc/tuxbox/config", 83))
+		self.put("/proc/net/tcp", "header\n")
+		self.assertEqual(core.oscam_health(self.root)["problems"], ["Port 83 jest zamknięty"])
 
 
 class Opkg(unittest.TestCase):

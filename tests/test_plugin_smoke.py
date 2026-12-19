@@ -167,6 +167,7 @@ class PluginSmoke(unittest.TestCase):
 		core.latest_skin = lambda: {"version": "0.6.8", "url": "u", "installed": None}
 		core.opkg_installed_version = lambda pkg: "1.3.0"
 		core.oscam_status = lambda: {"arch": "armv7l", "installed": None, "plan": {"version": "1.3.0"}, "error": None}
+		core.oscam_health = lambda: {"config": "/etc/tuxbox/config", "port": 83, "problems": []}
 
 		# „Wszystko”: tak, aktywuj skórkę – tak, OSCam – tak, restart – tak
 		session = Session([True, True, True, True])
@@ -179,6 +180,19 @@ class PluginSmoke(unittest.TestCase):
 		self.assertEqual(self.plugin.cfg.zainstalowana.value, "dual 2026-11")
 		self.assertIsNone(screen.queue)
 		self.assertFalse(screen.busy)
+
+	def test_oscam_repair_offered(self):
+		core = self.core
+		core.oscam_status = lambda: {"arch": "armv7l", "installed": "1.3.0", "plan": {"version": "1.3.0"}, "error": None}
+		core.opkg_installed_version = lambda pkg: "1.3.0"
+		states = [{"config": None, "port": None, "problems": ["Brakuje oscam.conf", "Port 83 jest zamknięty"]},
+			{"config": "/etc/tuxbox/config", "port": 83, "problems": []}]
+		core.oscam_health = lambda: states.pop(0)
+		session = Session([True])
+		self.plugin.E2Aktualizator(session).do_oscam()
+		console = [o for o in session.opened if o[0] == "Console"]
+		self.assertEqual(console[0][2]["cmdlist"], [core.oscam_fix_cmd(83)])
+		self.assertIn("działa", session.opened[-1][1][0])
 
 	def test_error_is_reported(self):
 		def boom():

@@ -20,7 +20,7 @@ wget -qO- https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/installe
 albo ręcznie:
 
 ```sh
-wget -O /tmp/e2akt.ipk https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/packages/enigma2-plugin-extensions-e2aktualizator_1.0.0_all.ipk
+wget -O /tmp/e2akt.ipk https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/packages/enigma2-plugin-extensions-e2aktualizator_1.1.0_all.ipk
 opkg install /tmp/e2akt.ipk
 ```
 
@@ -54,12 +54,25 @@ Kanały, których nie ma w zbiorze picons/picons (np. IPTV), zostaną bez logoty
 ### Skórka TvSat
 Wtyczka odczytuje najnowszy `enigma2-plugin-skins-tvsat_*_all.ipk` z katalogu `packages/` repozytorium skórki i instaluje go przez `opkg` w oknie konsoli. Potem proponuje ustawienie `TvSat/skin.xml` jako aktywnej skórki i restart GUI. Wariant Standard / Duże napisy wybierasz we wtyczce **TvSat — wygląd**.
 
-### OSCam Stability
-- **Pierwsza instalacja** uruchamia oryginalny `install.sh` z repozytorium oscam-stabilny (wykrycie architektury, SHA256, kopia konfiguracji, bez przełączania obecnego softcamu).
-- **Aktualizacja** (pakiet już zainstalowany): wtyczka czyta z `install.sh` paczkę dla Twojej architektury, sprawdza SHA256, kopiuje konfigurację do `/root/oscam-stability-backup` i instaluje nowszą wersję przez `opkg`.
-- Obecnie opublikowana jest tylko paczka ARMv7 (preview). Na ARM64 i innych procesorach wtyczka pokaże komunikat instalatora i nic nie zainstaluje.
+### OSCam Stability — pełna instalacja
+Jedno polecenie w menu wykonuje wszystko:
 
-Po instalacji wybierz `oscam-stability` w **Menu → Softcam**.
+1. oryginalny `install.sh` z oscam-stabilny (wykrycie architektury, SHA256, kopia konfiguracji),
+2. jeśli nie ma żadnego `oscam.conf` – tworzy `/etc/tuxbox/config/` z `oscam.conf` (dvbapi + WebIF), `oscam.user` (dvbapiau), `oscam.server` (wzór czytnika) i `oscam.dvbapi`; **istniejącej konfiguracji nie nadpisuje**,
+3. zatrzymuje dotychczasowy softcam, ustawia `oscam-stability` jako aktywny (`/etc/init.d/softcam`) i uruchamia go,
+4. diagnoza: katalog, `oscam.conf`, proces, port WebIF (domyślnie **83**, zmienisz w ustawieniach).
+
+WebIF: `http://IP_DEKODERA:83` – bez hasła, dostępny tylko z sieci lokalnej (hasło ustawisz w WebIF → Config → WebIf). Czytniki dodajesz w WebIF → Readers.
+
+Gdy OSCam Stability jest już zainstalowany, pozycja **OSCam** aktualizuje go do nowszej wersji albo sprawdza stan i proponuje naprawę.
+
+Naprawa bez wtyczki (terminal, root):
+
+```sh
+wget -qO- https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/src/usr/lib/enigma2/python/Plugins/Extensions/E2Aktualizator/oscam-napraw.sh | sh
+```
+
+Obecnie opublikowana jest tylko paczka ARMv7 (preview). Na ARM64 i innych procesorach wtyczka pokaże komunikat instalatora i nic nie zainstaluje.
 
 ### Aktualizacja wtyczki
 Pozycja **Sprawdź aktualizację tej wtyczki** porównuje wersję z `packages/LATEST` w tym repozytorium.
