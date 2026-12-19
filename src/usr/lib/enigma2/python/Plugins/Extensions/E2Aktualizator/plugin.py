@@ -33,6 +33,7 @@ cfg.picon_dir = ConfigSelection(default="/usr/share/enigma2/picon", choices=PICO
 cfg.picon_size = ConfigSelection(default="220x132-190x102", choices=list(core.PICON_SIZES))
 cfg.picon_style = ConfigSelection(default="light.on.transparent", choices=list(core.PICON_STYLES))
 cfg.picon_clean = ConfigYesNo(default=False)
+cfg.picon_snp = ConfigYesNo(default=True)
 cfg.picony_po_liscie = ConfigYesNo(default=True)
 cfg.oscam_port = ConfigSelection(default="83", choices=[("83", "83"), ("8888", "8888"), ("8080", "8080"), ("16002", "16002")])
 cfg.extmenu = ConfigYesNo(default=True)
@@ -42,6 +43,7 @@ FHD = getDesktop(0).size().width() >= 1920
 MENU = [
 	("lista", "Lista kanałów Bzyk83 – aktualizuj"),
 	("picony", "Pikony do listy kanałów – pobierz / aktualizuj"),
+	("raport", "Kanały bez pikon – raport"),
 	("skorka", "Skórka TvSat – instaluj / aktualizuj"),
 	("oscam", "OSCam Stability – instaluj / aktualizuj"),
 	("wszystko", "Wszystko po kolei"),
@@ -51,7 +53,8 @@ MENU = [
 
 INFO = {
 	"lista": "Pobiera najnowsze pliki list ze strony enigma2.hswg.pl (Bzyk83). Wybierasz konfigurację satelitów; obecne bukiety trafiają do kopii zapasowej.",
-	"picony": "Pobiera aktualny pakiet SRP z picons/picons i kopiuje tylko pikony kanałów z Twoich bukietów.",
+	"picony": "Pikony z picons/picons tylko dla kanałów z Twoich bukietów: najpierw po numerze usługi (SRP), brakujące po nazwie kanału. Na końcu raport kanałów bez logo.",
+	"raport": "Lista kanałów, dla których nadal nie ma pikony – z nazwą pliku do wgrania i bukietem.",
 	"skorka": "Instaluje najnowszy pakiet .ipk skórki TvSat z GitHub Baniak88/enigma2-skin i może ją od razu włączyć.",
 	"oscam": "Pełna instalacja OSCam Stability (Baniak88/oscam-stabilny, SHA256): konfiguracja /etc/tuxbox/config, WebIF, wybór softcamu i uruchomienie. Przy działającej instalacji – diagnoza i naprawa.",
 	"wszystko": "Lista kanałów (zapisana konfiguracja) → pikony → skórka TvSat → OSCam, na końcu restart GUI.",
@@ -85,9 +88,9 @@ def _skin(width, height, item_h, font, small, menu_h):
 
 class E2Aktualizator(Screen):
 	if FHD:
-		skin = _skin(1300, 860, 60, 34, 28, 7 * 60)
+		skin = _skin(1300, 900, 56, 32, 28, 8 * 56)
 	else:
-		skin = _skin(900, 580, 40, 24, 19, 7 * 40)
+		skin = _skin(900, 600, 38, 23, 19, 8 * 38)
 
 	def __init__(self, session):
 		Screen.__init__(self, session)
@@ -307,7 +310,14 @@ class E2Aktualizator(Screen):
 		if not answer:
 			return self.stopQueue()
 		self.runBg(core.update_picons, self._piconsDone, cfg.picon_dir.value, cfg.picon_size.value,
-			cfg.picon_style.value, cfg.picon_clean.value, self.progress)
+			cfg.picon_style.value, cfg.picon_clean.value, self.progress, core.E2_DIR, cfg.picon_snp.value)
+
+	def do_raport(self):
+		import os
+		path = core.default_report_path()
+		if not os.path.isfile(path):
+			return self.notify("Brak raportu – wszystkie kanały mają pikony albo pikony nie były jeszcze pobierane.")
+		self.session.open(Console, title="Kanały bez pikon", cmdlist=["cat '%s'" % path])
 
 	def _piconsDone(self, res):
 		try:
@@ -317,12 +327,13 @@ class E2Aktualizator(Screen):
 				Picon.resetPiconPath()
 		except Exception as err:
 			print("[E2Aktualizator] picon paths: %s" % err)
-		text = "Pikony %s zapisane w %s\nDopasowano %d z %d kanałów (%d plików)." % (
-			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["files"])
+		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopełnione po nazwie: %d" % (
+			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["srp"], res["snp"])
 		if res["removed"]:
 			text += "\nUsunięto nieużywanych: %d" % res["removed"]
-		if res["matched"] < res["channels"]:
-			text += "\nBrakujące logotypy nie istnieją w zbiorze picons/picons (np. kanały IPTV/feedy)."
+		if res["missing"]:
+			text += "\n\nBez pikony: %d, np.: %s" % (res["missing"], ", ".join(res["missing_names"]))
+			text += "\nPełna lista: Kanały bez pikon – raport\n(%s)" % res["report"]
 		self.notify(text, then=self._maybeRestart)
 
 	# ------------------------------------------------------------------ skórka
@@ -456,6 +467,7 @@ class E2AktSettings(ConfigListScreen, Screen):
 			getConfigListEntry("Katalog pikon", cfg.picon_dir),
 			getConfigListEntry("Rozmiar pikon", cfg.picon_size),
 			getConfigListEntry("Styl pikon", cfg.picon_style),
+			getConfigListEntry("Dopełniaj brakujące pikony po nazwie kanału", cfg.picon_snp),
 			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean),
 			getConfigListEntry("Proponuj pikony po zmianie listy", cfg.picony_po_liscie),
 			getConfigListEntry("Port WebIF OSCam (nowa konfiguracja)", cfg.oscam_port),

@@ -28,6 +28,34 @@ def make_ar(path, members):
 				f.write(b"\n")
 
 
+def make_snp_ipk(path):
+	buf = io.BytesIO()
+	with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+		for name, target in (("./picon/polsatnews.png", "logos/polsatnews.png"), ("./picon/tvn 7.png", "logos/tvn7.png")):
+			ti = tarfile.TarInfo(name)
+			ti.type, ti.linkname = tarfile.SYMTYPE, target
+			tar.addfile(ti)
+		for name, data in (("./picon/logos/polsatnews.png", b"PNG-PNEWS"), ("./picon/logos/tvn7.png", b"PNG-TVN7")):
+			ti = tarfile.TarInfo(name)
+			ti.size = len(data)
+			tar.addfile(ti, io.BytesIO(data))
+	make_ar(path, [("debian-binary", b"2.0\n"), ("control.tar.gz", b"x"), ("data.tar.gz", buf.getvalue())])
+
+
+LAMEDB = """eDVB services /4/
+transponders
+end
+services
+00007777:00c00000:0001:0001:1:0
+Polsat News HD
+p:Polsat
+00000005:00c00000:0003:0004:22:0
+TVN 7
+p:TVN
+end
+"""
+
+
 def make_picon_ipk(path, mode="gz"):
 	buf = io.BytesIO()
 	with tarfile.open(fileobj=buf, mode="w:" + mode) as tar:
@@ -219,21 +247,63 @@ class Picons(unittest.TestCase):
 		finally:
 			core.tarfile.open = orig
 
-	def test_update_picons_end_to_end(self):
+	def _update(self, by_name, srp_only_bouquet=False):
 		ipk = os.path.join(self.tmp, "remote.ipk")
 		make_picon_ipk(ipk, "gz")
+		snp = os.path.join(self.tmp, "remote-snp.ipk")
+		make_snp_ipk(snp)
 		dest = os.path.join(self.tmp, "picon")
-		os.makedirs(dest)
+		os.makedirs(dest, exist_ok=True)
 		open(os.path.join(dest, "1_0_1_DEAD_1_1_C00000_0_0_0.png"), "w").close()
 		open(os.path.join(dest, "moja_nazwa.png"), "w").close()
+		calls = []
+
+		def release(size, style, kind="srp"):
+			calls.append(kind)
+			path = ipk if kind == "srp" else snp
+			return {"tag": "2026-11-21--01-40-43", "url": "file://" + path, "size": os.path.getsize(path)}
 		orig = core.find_picon_release
-		core.find_picon_release = lambda size, style: {"tag": "2026-11-21--01-40-43", "url": "file://" + ipk, "size": os.path.getsize(ipk)}
+		core.find_picon_release = release
 		try:
-			res = core.update_picons(dest, "220x132-190x102", "light.on.transparent", clean=True, e2dir=self.e2)
+			res = core.update_picons(dest, "220x132-190x102", "light.on.transparent", clean=True, e2dir=self.e2,
+				by_name=by_name, report_path=os.path.join(self.tmp, "raport.txt"))
 		finally:
 			core.find_picon_release = orig
-		self.assertEqual((res["channels"], res["matched"], res["files"], res["removed"]), (5, 4, 4, 1))
 		self.assertTrue(os.path.exists(os.path.join(dest, "moja_nazwa.png")))
+		return res, calls, dest
+
+	def test_update_picons_srp_only(self):
+		res, calls, _ = self._update(by_name=False)
+		self.assertEqual(calls, ["srp"])
+		self.assertEqual((res["channels"], res["matched"], res["srp"], res["snp"], res["files"], res["removed"], res["missing"]), (5, 4, 4, 0, 4, 1, 1))
+		with open(res["report"], encoding="utf-8") as f:
+			report = f.read()
+		self.assertIn("1_0_1_7777_1_1_C00000_0_0_0.png | userbouquet.pl.tv", report)
+
+	def test_update_picons_fills_missing_by_name(self):
+		with open(os.path.join(self.e2, "lamedb"), "w") as f:
+			f.write(LAMEDB)
+		res, calls, dest = self._update(by_name=True)
+		self.assertEqual(calls, ["srp", "utf8snp"])
+		self.assertEqual((res["matched"], res["srp"], res["snp"], res["missing"], res["report"]), (5, 4, 1, 0, None))
+		with open(os.path.join(dest, "1_0_1_7777_1_1_C00000_0_0_0.png"), "rb") as f:
+			self.assertEqual(f.read(), b"PNG-PNEWS")
+		self.assertFalse(os.path.exists(os.path.join(self.tmp, "raport.txt")))
+
+	def test_snp_names(self):
+		self.assertEqual(core.snp_candidates("Polsat News HD"), ["polsat news hd", "polsatnewshd", "polsat news", "polsatnews"])
+		self.assertEqual(core.snp_candidates("TVP3 Poznań")[:2], ["tvp3 poznan\u0301", "tvp3poznan"])
+		self.assertEqual(core.snp_candidates("Canal+ Sport 2"), ["canal+ sport 2", "canalplussport2"])
+		self.assertEqual(core.snp_candidates("SID 0x1234"), [])
+
+	def test_channel_names_from_lamedb_and_description(self):
+		with open(os.path.join(self.e2, "lamedb"), "w") as f:
+			f.write(LAMEDB)
+		with open(os.path.join(self.e2, "userbouquet.opis.tv"), "w") as f:
+			f.write("#NAME x\n#SERVICE 1:0:16:5:3:4:C00000:0:0:0:\n#DESCRIPTION TVN Siedem\n")
+		ch = core.bouquet_channels(self.e2)
+		self.assertEqual(ch["1_0_16_5_3_4_C00000_0_0_0"]["names"], ["TVN Siedem", "TVN 7"])
+		self.assertEqual(ch["1_0_1_7777_1_1_C00000_0_0_0"]["names"], ["Polsat News HD"])
 
 	@unittest.skipUnless(REAL_PICON_IPK, "ustaw E2AKT_REAL_PICON_IPK=ścieżka do pakietu picons/picons")
 	def test_real_package(self):

@@ -153,7 +153,7 @@ class PluginSmoke(unittest.TestCase):
 		for cls in (self.plugin.E2Aktualizator, self.plugin.E2AktSettings):
 			root = ET.fromstring(cls.skin)
 			self.assertEqual(root.tag, "screen")
-		self.assertEqual(self.plugin._skin(900, 580, 40, 24, 19, 280).count("<widget"), 7)
+		self.assertEqual(self.plugin._skin(900, 600, 38, 23, 19, 304).count("<widget"), 7)
 
 	def test_all_steps(self):
 		core = self.core
@@ -163,7 +163,8 @@ class PluginSmoke(unittest.TestCase):
 			"channels": 10, "missing": [], "satellites": True, "backup": "/b.tar.gz"}
 		core.find_picon_release = lambda s, st: {"tag": "2026-11-21--01", "size": 1, "url": "u"}
 		core.wanted_picons = lambda e2dir=None: {"1_0_1_1_1_1_1_0_0_0"}
-		core.update_picons = lambda *a: {"tag": "2026-11-21", "dest": "/p", "matched": 9, "channels": 10, "files": 9, "removed": 0}
+		core.update_picons = lambda *a: {"tag": "2026-11-21", "dest": "/p", "matched": 9, "channels": 10, "files": 9, "removed": 0,
+			"srp": 8, "snp": 1, "missing": 1, "missing_names": ["Kanał X"], "report": "/r.txt"}
 		core.latest_skin = lambda: {"version": "0.6.8", "url": "u", "installed": None}
 		core.opkg_installed_version = lambda pkg: "1.3.0"
 		core.oscam_status = lambda: {"arch": "armv7l", "installed": None, "plan": {"version": "1.3.0"}, "error": None}

@@ -18,10 +18,11 @@ import shutil
 import subprocess
 import tarfile
 import time
+import unicodedata
 import zipfile
 from urllib.request import Request, urlopen
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
 
 E2_DIR = "/etc/enigma2"
@@ -403,22 +404,99 @@ def picon_variants(name):
 
 
 def wanted_picons(e2dir=E2_DIR):
-	names = set()
-	for path in _bouquet_files(e2dir):
-		try:
-			with open(path, encoding="utf-8", errors="ignore") as f:
-				text = f.read()
-		except OSError:
-			continue
-		for ref in SERVICE_RE.findall(text):
-			name = picon_name(ref)
-			if name:
-				names.add(name)
+	return set(bouquet_channels(e2dir))
+
+
+SERVICE_FULL_RE = re.compile(r"^#SERVICE\s+(.+?)\s*$")
+
+
+def lamedb_names(e2dir=E2_DIR):
+	"""Nazwy usług z lamedb5 albo lamedb: {(sid, tsid, onid, ns): nazwa}."""
+	names = {}
+	path5 = os.path.join(e2dir, "lamedb5")
+	try:
+		if os.path.isfile(path5):
+			with open(path5, encoding="utf-8", errors="ignore") as f:
+				for line in f:
+					m = re.match(r'^s:([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+):\d+:\d+(?::\d+)?,"(.*?)"', line)
+					if m:
+						names[(int(m.group(1), 16), int(m.group(3), 16), int(m.group(4), 16), int(m.group(2), 16))] = m.group(5)
+			return names
+		with open(os.path.join(e2dir, "lamedb"), encoding="utf-8", errors="ignore") as f:
+			lines = f.read().split("\n")
+	except OSError:
+		return names
+	try:
+		i = lines.index("services") + 1
+	except ValueError:
+		return names
+	while i + 1 < len(lines) and lines[i] != "end":
+		parts = lines[i].split(":")
+		if len(parts) >= 4:
+			try:
+				names[(int(parts[0], 16), int(parts[2], 16), int(parts[3], 16), int(parts[1], 16))] = lines[i + 1]
+			except ValueError:
+				pass
+		i += 3
 	return names
 
 
-def find_picon_release(size, style):
-	prefix = "enigma2-plugin-picons-srp-full.%s.%s_" % (size, style)
+def bouquet_channels(e2dir=E2_DIR):
+	"""{nazwa SRP: {"names": nazwy kanału, "ref": referencja, "bouquet": plik}} dla kanałów z bukietów."""
+	lamedb = None
+	channels = {}
+	for path in _bouquet_files(e2dir):
+		try:
+			with open(path, encoding="utf-8", errors="ignore") as f:
+				lines = f.read().splitlines()
+		except OSError:
+			continue
+		for i, line in enumerate(lines):
+			m = SERVICE_FULL_RE.match(line)
+			if not m:
+				continue
+			ref = m.group(1)
+			name = picon_name(ref)
+			if not name:
+				continue
+			entry = channels.setdefault(name, {"names": [], "ref": ref.split(":http")[0][:60], "bouquet": os.path.basename(path)})
+			fields = ref.split(":")
+			if len(fields) > 10 and fields[-1].strip() and not fields[-1].startswith("http"):
+				entry["names"].append(fields[-1].strip())
+			if i + 1 < len(lines) and lines[i + 1].startswith("#DESCRIPTION"):
+				entry["names"].append(lines[i + 1][12:].strip(": ").strip())
+			if lamedb is None:
+				lamedb = lamedb_names(e2dir)
+			f = name.split("_")
+			key = (int(f[3], 16), int(f[4], 16), int(f[5], 16), int(f[6], 16))
+			if key in lamedb:
+				entry["names"].append(lamedb[key])
+	for entry in channels.values():
+		entry["names"] = [n for n in dict.fromkeys(entry["names"]) if n]
+	return channels
+
+
+_SNP_BLACKLIST = set('\\/:*?"<>|\0')
+
+
+def snp_candidates(service_name):
+	"""Nazwy pikon po nazwie kanału – ta sama kolejność co getPiconName() w OpenATV."""
+	name = "".join(c for c in service_name if not (0x80 <= ord(c) <= 0x9F))
+	name = unicodedata.normalize("NFKD", "".join(c for c in name if c not in _SNP_BLACKLIST and ord(c) > 31)).strip().lower()
+	if not name or "sid 0x" in name or name == "__":
+		return []
+	legacy = re.sub("[^a-z0-9]", "", name.replace("&", "and").replace("+", "plus").replace("*", "star"))
+	strip = lambda x: re.sub(r"(fhd|uhd|hd|sd|4k)$", "", x).strip()
+	out = [name, legacy, strip(name), strip(legacy)]
+	return [x for x in dict.fromkeys(out) if x]
+
+
+def picon_present(name, dest_dir):
+	return any(os.path.exists(os.path.join(dest_dir, v + ".png")) for v in picon_variants(name))
+
+
+def find_picon_release(size, style, kind="srp"):
+	prefix = "enigma2-plugin-picons-%s-full.%s.%s_" % (kind, size, style)
 	try:
 		releases = json.loads(http_get(PICONS_API, 30).decode("utf-8"))
 		for rel in releases:
@@ -525,9 +603,15 @@ def _norm(path):
 
 
 def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
-	"""Kopiuje z data.tar tylko pikony o nazwach z `wanted`. Obsługuje symlinki i hardlinki."""
+	"""Kopiuje z data.tar tylko pikony o nazwach z `wanted`. Obsługuje symlinki i hardlinki.
+
+	wanted: zbiór nazw (zapis pod tą samą nazwą) albo słownik nazwa_w_pakiecie -> nazwy docelowe.
+	"""
+	if not isinstance(wanted, dict):
+		wanted = {name: (name,) for name in wanted}
 	os.makedirs(dest_dir, exist_ok=True)
 	installed = set()
+	claimed = set()   # pierwsze trafienie wygrywa (kolejność jak w pakiecie)
 	pending = {}  # ścieżka w archiwum -> nazwy docelowe
 
 	def write(fileobj, names):
@@ -548,13 +632,14 @@ def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
 			base = posixpath.basename(member.name)
 			if not base.endswith(".png"):
 				continue
-			name = base[:-4]
-			if name not in wanted or name in installed:
+			targets = [t for t in wanted.get(base[:-4], ()) if t not in installed and t not in claimed]
+			if not targets:
 				continue
+			claimed.update(targets)
 			if member.isfile():
-				write(tar.extractfile(member), [name])
+				write(tar.extractfile(member), targets)
 			elif member.issym() or member.islnk():
-				pending.setdefault(link_target(member), set()).add(name)
+				pending.setdefault(link_target(member), set()).update(targets)
 
 	rounds = 0
 	while pending and rounds < 4:
@@ -577,35 +662,80 @@ def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
 	return installed
 
 
-def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_DIR):
-	channels = wanted_picons(e2dir)
+def _download_and_extract(kind, size, style, wanted, dest_dir, progress, label):
+	progress("Szukanie najnowszych pikon %s (picons/picons)…" % label)
+	release = find_picon_release(size, style, kind)
+	needed = int(release["size"] * 2.2) if release["size"] else 400 * 1048576
+	work = pick_workdir(needed)
+	ipk = os.path.join(work, "picons-%s.ipk" % kind)
+	try:
+		def dl(done, total):
+			if total:
+				progress("Pobieranie pikon %s: %d%% z %d MB" % (label, done * 100 // total, total // 1048576))
+			else:
+				progress("Pobieranie pikon %s: %d MB" % (label, done // 1048576))
+		download(release["url"], ipk, dl, timeout=90)
+		progress("Rozpakowywanie pakietu pikon %s…" % label)
+		data = extract_ipk_data(ipk, work)
+		_silent_remove(ipk)
+		return release, extract_matching_picons(data, wanted, dest_dir, progress)
+	finally:
+		shutil.rmtree(work, ignore_errors=True)
+
+
+def default_report_path():
+	if os.path.ismount("/media/hdd") and os.access("/media/hdd", os.W_OK):
+		return "/media/hdd/e2aktualizator-brakujace-pikony.txt"
+	return "/home/root/e2aktualizator-brakujace-pikony.txt"
+
+
+def write_missing_report(path, missing, channels):
+	os.makedirs(os.path.dirname(path), exist_ok=True)
+	lines = [
+		"Kanały bez pikony – Aktualizator E2 %s, %s" % (VERSION, time.strftime("%Y-%m-%d %H:%M")),
+		"Brakujące: %d. Format: nazwa kanału | plik pikony do dodania | bukiet" % len(missing),
+		"Pikonę możesz wgrać ręcznie pod podaną nazwą albo zgłosić kanał na github.com/picons/picons",
+		"",
+	]
+	for name in sorted(missing, key=lambda n: (channels[n]["bouquet"], (channels[n]["names"] or [n])[0].lower())):
+		ch = channels[name]
+		lines.append("%s | %s.png | %s" % ((ch["names"] or ["(bez nazwy)"])[0], name, ch["bouquet"]))
+	with open(path, "w", encoding="utf-8") as f:
+		f.write("\n".join(lines) + "\n")
+	return path
+
+
+def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_DIR, by_name=True, report_path=None):
+	channels = bouquet_channels(e2dir)
 	if not channels:
 		raise UpdaterError("W bukietach nie ma kanałów. Najpierw zainstaluj listę kanałów.")
 	mount = _mount_of(dest_dir)
 	if mount.startswith("/media/") and not os.path.ismount(mount):
 		raise UpdaterError("Nośnik %s nie jest podłączony. Zmień katalog pikon w ustawieniach." % mount)
+
+	# 1) pikony SRP – po numerze usługi
 	wanted = set()
 	for name in channels:
 		wanted.update(picon_variants(name))
+	release, installed = _download_and_extract("srp", size, style, wanted, dest_dir, progress, "SRP")
+	srp_matched = sum(1 for n in channels if any(v in installed for v in picon_variants(n)))
 
-	progress("Szukanie najnowszych pikon (picons/picons)…")
-	release = find_picon_release(size, style)
-	needed = int(release["size"] * 2.2) if release["size"] else 400 * 1048576
-	work = pick_workdir(needed)
-	ipk = os.path.join(work, "picons.ipk")
-	try:
-		def dl(done, total):
-			if total:
-				progress("Pobieranie pikon %s: %d%% (%d MB)" % (release["tag"][:10], done * 100 // total, total // 1048576))
-			else:
-				progress("Pobieranie pikon: %d MB" % (done // 1048576))
-		download(release["url"], ipk, dl, timeout=90)
-		progress("Rozpakowywanie pakietu pikon…")
-		data = extract_ipk_data(ipk, work)
-		_silent_remove(ipk)
-		installed = extract_matching_picons(data, wanted, dest_dir, progress)
-	finally:
-		shutil.rmtree(work, ignore_errors=True)
+	# 2) brakujące – po nazwie kanału (utf8snp), zapis pod nazwą SRP danego kanału
+	snp_matched = 0
+	missing = [n for n in channels if not picon_present(n, dest_dir)]
+	if by_name and missing:
+		mapping = {}
+		for name in missing:
+			for service_name in channels[name]["names"]:
+				for candidate in snp_candidates(service_name):
+					mapping.setdefault(candidate, [])
+					if name not in mapping[candidate]:
+						mapping[candidate].append(name)
+		if mapping:
+			_, by_snp = _download_and_extract("utf8snp", size, style, mapping, dest_dir, progress, "po nazwie")
+			installed |= by_snp
+			snp_matched = len(by_snp)
+		missing = [n for n in channels if not picon_present(n, dest_dir)]
 
 	removed = 0
 	if clean:
@@ -613,12 +743,21 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in installed:
 				_silent_remove(os.path.join(dest_dir, fn))
 				removed += 1
-	matched = sum(1 for n in channels if any(v in installed for v in picon_variants(n)))
+		missing = [n for n in channels if not picon_present(n, dest_dir)]
+
+	report = write_missing_report(report_path or default_report_path(), missing, channels) if missing else None
+	if not missing:
+		_silent_remove(report_path or default_report_path())
 	return {
 		"channels": len(channels),
-		"matched": matched,
+		"matched": len(channels) - len(missing),
+		"srp": srp_matched,
+		"snp": snp_matched,
 		"files": len(installed),
 		"removed": removed,
+		"missing": len(missing),
+		"missing_names": [(channels[n]["names"] or [n])[0] for n in missing[:8]],
+		"report": report,
 		"tag": release["tag"],
 		"dest": dest_dir,
 	}
