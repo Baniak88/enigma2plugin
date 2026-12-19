@@ -1,0 +1,752 @@
+# -*- coding: utf-8 -*-
+"""Aktualizator E2 – logika bez zależności od Enigma2 (testowalna na PC).
+
+Funkcje:
+  * listy kanałów Bzyk83 z enigma2.hswg.pl (zawsze najnowsze pliki ze strony),
+  * pikony SRP z picons/picons dopasowane do usług w zainstalowanych bukietach,
+  * skórka TvSat z github.com/Baniak88/enigma2-skin,
+  * OSCam Stability z github.com/Baniak88/oscam-stabilny,
+  * samoaktualizacja z github.com/Baniak88/enigma2plugin.
+"""
+import fnmatch
+import glob
+import json
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+import zipfile
+from urllib.request import Request, urlopen
+
+VERSION = "1.0.0"
+UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
+
+E2_DIR = "/etc/enigma2"
+TUXBOX_DIR = "/etc/tuxbox"
+
+BZYK_PAGE = "https://enigma2.hswg.pl/listy-kanalow-e2-by-bzyk83/"
+BZYK_HOST = "https://enigma2.hswg.pl"
+
+PICONS_API = "https://api.github.com/repos/picons/picons/releases?per_page=20"
+PICONS_HTML = "https://github.com/picons/picons/releases"
+PICONS_DL = "https://github.com/picons/picons/releases/download/%s/%s"
+
+SKIN_PKG = "enigma2-plugin-skins-tvsat"
+SKIN_API = "https://api.github.com/repos/Baniak88/enigma2-skin/contents/packages?ref=main"
+SKIN_RAW = "https://raw.githubusercontent.com/Baniak88/enigma2-skin/main/"
+SKIN_FILE = "TvSat/skin.xml"
+
+OSCAM_PKG = "enigma2-softcams-oscam-stability"
+OSCAM_REPO = "Baniak88/oscam-stabilny"
+OSCAM_INSTALL_URL = "https://raw.githubusercontent.com/Baniak88/oscam-stabilny/main/install.sh"
+
+PLUGIN_PKG = "enigma2-plugin-extensions-e2aktualizator"
+PLUGIN_RAW = "https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/"
+
+LIST_LABELS = (
+	("hb", "Hot Bird 13°E"),
+	("dual", "Dual 13°E + 19.2°E"),
+	("3x1", "3×1: 13°E, 19.2°E, 23.5°E"),
+	("4x1", "4×1: 13°E, 19.2°E, 23.5°E, 28.2°E"),
+	("5x1", "5×1: 13°E, 16°E, 19.2°E, 23.5°E, 28.2°E"),
+	("6x1", "6×1: 4.8°E, 13°E, 16°E, 19.2°E, 23.5°E, 28.2°E"),
+	("8x1", "8×1: 4.8°E … 28.2°E, 5°W, 0.8°W"),
+)
+
+PICON_SIZES = (
+	("220x132-190x102", "220×132 (Full HD)"),
+	("100x60-86x46", "100×60 (HD, mało miejsca)"),
+)
+PICON_STYLES = (
+	("light.on.transparent", "jasne logo, przezroczyste tło (ciemne skórki)"),
+	("dark.on.transparent", "ciemne logo, przezroczyste tło"),
+	("dark.on.reflection", "ciemne logo z odbiciem"),
+)
+
+
+class UpdaterError(Exception):
+	pass
+
+
+def _noop(*args):
+	pass
+
+
+# --------------------------------------------------------------------------- HTTP
+
+def _urlopen(url, timeout):
+	return urlopen(Request(url, headers={"User-Agent": UA, "Accept": "*/*"}), timeout=timeout)
+
+
+def _external_download(url, dest, timeout):
+	"""Zapas dla starszych obrazów, w których urllib nie radzi sobie z TLS."""
+	commands = (
+		["wget", "-q", "-T", str(timeout), "-U", UA, "-O", dest, url],
+		["curl", "-fsSL", "--connect-timeout", "20", "-A", UA, "-o", dest, url],
+	)
+	for cmd in commands:
+		if shutil.which(cmd[0]) is None:
+			continue
+		try:
+			if subprocess.call(cmd) == 0 and os.path.getsize(dest) > 0:
+				return True
+		except (OSError, subprocess.SubprocessError):
+			pass
+	return False
+
+
+def download(url, dest, progress=_noop, timeout=60):
+	"""Pobiera url do pliku dest. progress(pobrane_bajty, rozmiar_lub_0)."""
+	part = dest + ".part"
+	try:
+		with _urlopen(url, timeout) as resp, open(part, "wb") as out:
+			total = int(resp.headers.get("Content-Length") or 0)
+			done = 0
+			last = 0.0
+			while True:
+				chunk = resp.read(256 * 1024)
+				if not chunk:
+					break
+				out.write(chunk)
+				done += len(chunk)
+				now = time.time()
+				if now - last > 0.5:
+					progress(done, total)
+					last = now
+		if total and done != total:
+			raise UpdaterError("Przerwane pobieranie (%d z %d B)" % (done, total))
+		os.replace(part, dest)
+		return dest
+	except Exception as err:
+		_silent_remove(part)
+		if _external_download(url, part, timeout):
+			os.replace(part, dest)
+			return dest
+		_silent_remove(part)
+		raise UpdaterError("Nie udało się pobrać %s\n%s" % (url, err))
+
+
+def http_get(url, timeout=60):
+	try:
+		with _urlopen(url, timeout) as resp:
+			return resp.read()
+	except Exception as err:
+		tmp = "/tmp/e2akt-get-%d" % os.getpid()
+		try:
+			if _external_download(url, tmp, timeout):
+				with open(tmp, "rb") as f:
+					return f.read()
+		finally:
+			_silent_remove(tmp)
+		raise UpdaterError("Nie udało się pobrać %s\n%s" % (url, err))
+
+
+def _silent_remove(path):
+	try:
+		os.remove(path)
+	except OSError:
+		pass
+
+
+def version_tuple(text):
+	return tuple(int(x) for x in re.findall(r"\d+", text or ""))
+
+
+def free_bytes(path):
+	try:
+		st = os.statvfs(path)
+		return st.f_bavail * st.f_frsize
+	except OSError:
+		return 0
+
+
+def pick_workdir(needed=0, candidates=("/media/hdd", "/media/usb", "/media/mmc", "/tmp")):
+	"""Katalog roboczy z największą ilością wolnego miejsca (dysk/USB przed RAM)."""
+	best, best_free = None, -1
+	for base in candidates:
+		if base != "/tmp" and not os.path.ismount(base):
+			continue
+		if not os.access(base, os.W_OK):
+			continue
+		free = free_bytes(base)
+		if free > best_free:
+			best, best_free = base, free
+	if best is None or (needed and best_free < needed):
+		raise UpdaterError("Za mało miejsca na pliki tymczasowe (potrzeba ok. %d MB). Podłącz dysk lub pendrive."
+			% (needed // 1048576 + 1))
+	work = os.path.join(best, "e2aktualizator-tmp")
+	os.makedirs(work, exist_ok=True)
+	return work
+
+
+# --------------------------------------------------------------------------- opkg
+
+def opkg_installed_version(package, status_files=("/var/lib/opkg/status", "/usr/lib/opkg/status")):
+	for path in status_files:
+		try:
+			with open(path, encoding="utf-8", errors="ignore") as f:
+				text = f.read()
+		except OSError:
+			continue
+		for block in text.split("\n\n"):
+			if re.search(r"^Package:\s*%s\s*$" % re.escape(package), block, re.M):
+				if re.search(r"^Status:.*not-installed", block, re.M):
+					return None
+				m = re.search(r"^Version:\s*(\S+)", block, re.M)
+				return m.group(1) if m else "?"
+	return None
+
+
+# --------------------------------------------------------------------------- listy kanałów
+
+LINK_RE = re.compile(
+	r"(?:https?://(?:www\.)?enigma2\.hswg\.pl)?/wp-content/uploads/(\d{4})/(\d{2})/([A-Za-z0-9_.\-]+)\.zip", re.I)
+LIST_EXCLUDE = ("downloader", "plugin", "picon", "kodi", "s4a")
+LIST_FILE_RE = re.compile(r"^(lamedb5?|bouquets\.(tv|radio)|userbouquet\..+|alternatives\..+|blacklist|whitelist)$", re.I)
+OLD_LIST_RE = re.compile(r"^(lamedb5?|bouquets\.(tv|radio)|userbouquet\..+\.(tv|radio)|alternatives\..+\.(tv|radio))$")
+
+
+def list_label(name):
+	return dict(LIST_LABELS).get(name, name)
+
+
+def parse_channel_lists(html):
+	"""Zwraca najnowszy plik każdej listy: [{name, label, stamp, url}]."""
+	found = {}
+	for m in LINK_RE.finditer(html):
+		year, month, fname = m.groups()
+		low = fname.lower()
+		if any(x in low for x in LIST_EXCLUDE):
+			continue
+		mm = re.match(r"^(.*?)(?:-(\d+))?$", low)
+		name, suffix = mm.group(1), int(mm.group(2) or 0)
+		key = (int(year), int(month), suffix)
+		if name not in found or key > found[name]["key"]:
+			found[name] = {
+				"name": name,
+				"label": list_label(name),
+				"stamp": "%s-%s" % (year, month),
+				"url": "%s/wp-content/uploads/%s/%s/%s.zip" % (BZYK_HOST, year, month, fname),
+				"key": key,
+			}
+	order = [n for n, _ in LIST_LABELS]
+	result = sorted(found.values(), key=lambda x: (order.index(x["name"]) if x["name"] in order else len(order), x["name"]))
+	for item in result:
+		del item["key"]
+	return result
+
+
+def fetch_channel_lists():
+	html = http_get(BZYK_PAGE, 45).decode("utf-8", "ignore")
+	lists = parse_channel_lists(html)
+	if not lists:
+		raise UpdaterError("Na stronie Bzyk83 nie znaleziono plików list kanałów.\nStrona mogła zmienić układ.")
+	return lists
+
+
+def _bouquet_files(e2dir):
+	files = []
+	for pattern in ("userbouquet.*.tv", "userbouquet.*.radio", "alternatives.*.tv", "alternatives.*.radio"):
+		files.extend(glob.glob(os.path.join(e2dir, pattern)))
+	return sorted(files)
+
+
+def backup_channel_list(e2dir=E2_DIR, tuxdir=TUXBOX_DIR, backup_dir=None, keep=5):
+	backup_dir = backup_dir or default_backup_dir()
+	os.makedirs(backup_dir, exist_ok=True)
+	path = os.path.join(backup_dir, "lista-kanalow-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
+	with tarfile.open(path, "w:gz") as tar:
+		for name in sorted(os.listdir(e2dir)) if os.path.isdir(e2dir) else []:
+			if OLD_LIST_RE.match(name) or name in ("blacklist", "whitelist"):
+				tar.add(os.path.join(e2dir, name), arcname="enigma2/" + name)
+		sat = os.path.join(tuxdir, "satellites.xml")
+		if os.path.isfile(sat):
+			tar.add(sat, arcname="tuxbox/satellites.xml")
+	old = sorted(glob.glob(os.path.join(backup_dir, "lista-kanalow-*.tar.gz")))
+	for stale in old[:-keep]:
+		_silent_remove(stale)
+	return path
+
+
+def default_backup_dir():
+	if os.path.ismount("/media/hdd") and os.access("/media/hdd", os.W_OK):
+		return "/media/hdd/backup/e2aktualizator"
+	return "/home/root/e2aktualizator-backup"
+
+
+def install_channel_list(zip_path, e2dir=E2_DIR, tuxdir=TUXBOX_DIR, backup_dir=None):
+	"""Instaluje listę z archiwum ZIP. Zwraca podsumowanie (dict)."""
+	try:
+		zf = zipfile.ZipFile(zip_path)
+	except zipfile.BadZipFile:
+		raise UpdaterError("Pobrany plik nie jest poprawnym archiwum ZIP.")
+	with zf:
+		infos = [i for i in zf.infolist() if not i.filename.endswith("/") and "__MACOSX" not in i.filename]
+		by_dir = {}
+		for info in infos:
+			d, b = posixpath.split(info.filename.replace("\\", "/"))
+			by_dir.setdefault(d, {})[b] = info
+		roots = [d for d, files in by_dir.items()
+			if any(k.lower() == "bouquets.tv" or k.lower().startswith("lamedb") for k in files)]
+		if not roots:
+			raise UpdaterError("Archiwum nie zawiera listy kanałów (brak lamedb / bouquets.tv).")
+		root = max(roots, key=lambda d: (sum(1 for k in by_dir[d] if k.lower().startswith("userbouquet.")), -d.count("/")))
+		files = {}
+		for name, info in by_dir[root].items():
+			if LIST_FILE_RE.match(name):
+				low = name.lower()
+				target = low if low.startswith(("lamedb", "bouquets.")) or low in ("blacklist", "whitelist") else name
+				files[target] = info
+		if "lamedb" not in files and "lamedb5" not in files:
+			raise UpdaterError("W archiwum brakuje pliku lamedb.")
+		if "bouquets.tv" not in files:
+			raise UpdaterError("W archiwum brakuje pliku bouquets.tv.")
+		sat = next((i for i in infos if posixpath.basename(i.filename).lower() == "satellites.xml"), None)
+
+		os.makedirs(e2dir, exist_ok=True)
+		backup = backup_channel_list(e2dir, tuxdir, backup_dir)
+		for name in os.listdir(e2dir):
+			if OLD_LIST_RE.match(name):
+				_silent_remove(os.path.join(e2dir, name))
+		for name, info in files.items():
+			_atomic_write(os.path.join(e2dir, name), zf.read(info))
+		sat_written = False
+		if sat is not None:
+			os.makedirs(tuxdir, exist_ok=True)
+			data = zf.read(sat)
+			target = os.path.join(tuxdir, "satellites.xml")
+			old = None
+			if os.path.isfile(target):
+				with open(target, "rb") as f:
+					old = f.read()
+			if old != data:
+				_atomic_write(target, data)
+				sat_written = True
+
+	with open(os.path.join(e2dir, "bouquets.tv"), encoding="utf-8", errors="ignore") as f:
+		referenced = re.findall(r'FROM BOUQUET "([^"]+)"', f.read())
+	missing = [b for b in referenced if not os.path.isfile(os.path.join(e2dir, b))]
+	return {
+		"root": root or "/",
+		"files": len(files),
+		"bouquets": len(referenced),
+		"missing": missing,
+		"channels": len(wanted_picons(e2dir)),
+		"satellites": sat_written,
+		"backup": backup,
+	}
+
+
+def _atomic_write(path, data):
+	tmp = path + ".e2akt"
+	with open(tmp, "wb") as f:
+		f.write(data)
+	os.replace(tmp, path)
+
+
+def update_channel_list(item, progress=_noop, e2dir=E2_DIR, tuxdir=TUXBOX_DIR):
+	tmp = "/tmp/e2akt-lista-%s.zip" % item["name"]
+	progress("Pobieranie listy %s (%s)…" % (item["label"], item["stamp"]))
+	download(item["url"], tmp, lambda d, t: progress("Pobieranie listy: %d kB" % (d // 1024)))
+	try:
+		progress("Instalowanie listy kanałów…")
+		result = install_channel_list(tmp, e2dir, tuxdir)
+	finally:
+		_silent_remove(tmp)
+	result["name"] = item["name"]
+	result["stamp"] = item["stamp"]
+	return result
+
+
+# --------------------------------------------------------------------------- pikony
+
+SERVICE_RE = re.compile(r"^#SERVICE\s+([0-9A-Fa-f]+(?::[0-9A-Fa-f]*){9})", re.M)
+SRP_NAME_RE = re.compile(r"^[0-9A-F]+(?:_[0-9A-F]+){9}$")
+
+
+def picon_name(ref):
+	"""Nazwa pikony SRP (bez .png) dla referencji usługi albo None."""
+	fields = ref.strip().upper().split(":")[:10]
+	if len(fields) < 10 or not all(fields):
+		return None
+	try:
+		flags = int(fields[1], 16)
+		sid = int(fields[3], 16)
+	except ValueError:
+		return None
+	# katalog / mustDescent / canDescent / znacznik / grupa (alternatywy)
+	if flags & (0x1 | 0x2 | 0x4 | 0x40 | 0x80) or sid == 0:
+		return None
+	return "_".join(fields)
+
+
+def picon_variants(name):
+	"""Nazwy, pod którymi Enigma2 (OpenATV) szuka pikony – ta sama kolejność co getPiconName()."""
+	fields = name.split("_")
+	out = [name]
+	if not fields[6].endswith("0000"):
+		fields[6] = fields[6][:-4] + "0000"
+		out.append("_".join(fields))
+	if fields[0] != "1":
+		fields[0] = "1"
+		out.append("_".join(fields))
+	if fields[2] != "1":
+		fields[2] = "1"
+		out.append("_".join(fields))
+	return out
+
+
+def wanted_picons(e2dir=E2_DIR):
+	names = set()
+	for path in _bouquet_files(e2dir):
+		try:
+			with open(path, encoding="utf-8", errors="ignore") as f:
+				text = f.read()
+		except OSError:
+			continue
+		for ref in SERVICE_RE.findall(text):
+			name = picon_name(ref)
+			if name:
+				names.add(name)
+	return names
+
+
+def find_picon_release(size, style):
+	prefix = "enigma2-plugin-picons-srp-full.%s.%s_" % (size, style)
+	try:
+		releases = json.loads(http_get(PICONS_API, 30).decode("utf-8"))
+		for rel in releases:
+			tag = rel.get("tag_name", "")
+			if tag.startswith("channellists") or rel.get("draft") or rel.get("prerelease"):
+				continue
+			for asset in rel.get("assets", []):
+				name = asset.get("name", "")
+				if name.startswith(prefix) and name.endswith(".ipk"):
+					return {"tag": tag, "url": asset["browser_download_url"], "size": int(asset.get("size") or 0)}
+	except Exception:
+		pass  # np. limit zapytań API – zapasowo strona HTML
+	html = http_get(PICONS_HTML, 30).decode("utf-8", "ignore")
+	tags = sorted(set(re.findall(r"/picons/picons/releases/tag/(\d{4}-\d{2}-\d{2}--\d{2}-\d{2}-\d{2})", html)), reverse=True)
+	if not tags:
+		raise UpdaterError("Nie znaleziono aktualnego wydania pikon w picons/picons.")
+	tag = tags[0]
+	return {"tag": tag, "url": PICONS_DL % (tag, "%s%s_all.ipk" % (prefix, tag)), "size": 0}
+
+
+def ar_members(path):
+	with open(path, "rb") as f:
+		if f.read(8) != b"!<arch>\n":
+			raise UpdaterError("Pakiet pikon ma nieznany format (to nie jest .ipk).")
+		while True:
+			header = f.read(60)
+			if len(header) < 60:
+				return
+			name = header[:16].decode("ascii", "ignore").strip().rstrip("/")
+			size = int(header[48:58].decode("ascii").strip())
+			offset = f.tell()
+			yield name, offset, size
+			f.seek(offset + size + (size % 2))
+
+
+def extract_ipk_data(ipk_path, workdir):
+	"""Wycina data.tar.* z pakietu .ipk (format ar albo tar.gz)."""
+	with open(ipk_path, "rb") as f:
+		is_ar = f.read(8).startswith(b"!<arch>")
+	if not is_ar:
+		with tarfile.open(ipk_path) as outer:
+			member = next((m for m in outer.getmembers() if posixpath.basename(m.name).startswith("data.tar")), None)
+			if member is None:
+				raise UpdaterError("Pakiet nie zawiera data.tar.")
+			dest = os.path.join(workdir, posixpath.basename(member.name))
+			with outer.extractfile(member) as src, open(dest, "wb") as out:
+				shutil.copyfileobj(src, out, 1 << 20)
+			return dest
+	for name, offset, size in ar_members(ipk_path):
+		if name.startswith("data.tar"):
+			dest = os.path.join(workdir, name)
+			with open(ipk_path, "rb") as src, open(dest, "wb") as out:
+				src.seek(offset)
+				left = size
+				while left:
+					chunk = src.read(min(left, 1 << 20))
+					if not chunk:
+						raise UpdaterError("Uszkodzony pakiet pikon.")
+					out.write(chunk)
+					left -= len(chunk)
+			return dest
+	raise UpdaterError("Pakiet nie zawiera data.tar.")
+
+
+class _TarStream(object):
+	"""Strumieniowe czytanie tar(.gz/.xz); gdy Python nie ma lzma, używa xz/unxz."""
+
+	def __init__(self, path):
+		self.path = path
+		self.proc = None
+		self.tar = None
+
+	def __enter__(self):
+		try:
+			self.tar = tarfile.open(self.path, mode="r|*")
+		except (tarfile.CompressionError, tarfile.ReadError, ImportError):
+			if not self.path.endswith((".xz", ".lzma")):
+				raise UpdaterError("Nie można rozpakować %s" % os.path.basename(self.path))
+			for cmd in (["xz", "-dc", self.path], ["unxz", "-c", self.path]):
+				if shutil.which(cmd[0]):
+					self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+					self.tar = tarfile.open(fileobj=self.proc.stdout, mode="r|")
+					break
+			else:
+				raise UpdaterError("Brak obsługi xz (zainstaluj: opkg install xz).")
+		return self.tar
+
+	def __exit__(self, *exc):
+		try:
+			self.tar.close()
+		finally:
+			if self.proc:
+				self.proc.stdout.close()
+				self.proc.kill()
+				self.proc.wait()
+		return False
+
+
+def _norm(path):
+	path = posixpath.normpath(path)
+	while path.startswith("./"):
+		path = path[2:]
+	return path.lstrip("/")
+
+
+def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
+	"""Kopiuje z data.tar tylko pikony o nazwach z `wanted`. Obsługuje symlinki i hardlinki."""
+	os.makedirs(dest_dir, exist_ok=True)
+	installed = set()
+	pending = {}  # ścieżka w archiwum -> nazwy docelowe
+
+	def write(fileobj, names):
+		data = fileobj.read()
+		for name in names:
+			_atomic_write(os.path.join(dest_dir, name + ".png"), data)
+			installed.add(name)
+
+	def link_target(member):
+		if member.issym():
+			return _norm(posixpath.join(posixpath.dirname(member.name), member.linkname))
+		return _norm(member.linkname)
+
+	with _TarStream(data_path) as tar:
+		for count, member in enumerate(tar, 1):
+			if count % 2000 == 0:
+				progress("Przeszukiwanie pakietu pikon: %d plików, dopasowano %d" % (count, len(installed)))
+			base = posixpath.basename(member.name)
+			if not base.endswith(".png"):
+				continue
+			name = base[:-4]
+			if name not in wanted or name in installed:
+				continue
+			if member.isfile():
+				write(tar.extractfile(member), [name])
+			elif member.issym() or member.islnk():
+				pending.setdefault(link_target(member), set()).add(name)
+
+	rounds = 0
+	while pending and rounds < 4:
+		rounds += 1
+		progress("Rozwiązywanie dowiązań pikon (%d)…" % len(pending))
+		following = {}
+		with _TarStream(data_path) as tar:
+			for member in tar:
+				path = _norm(member.name)
+				names = pending.pop(path, None)
+				if not names:
+					continue
+				if member.isfile():
+					write(tar.extractfile(member), names)
+				elif member.issym() or member.islnk():
+					following.setdefault(link_target(member), set()).update(names)
+				if not pending:
+					break
+		pending = following
+	return installed
+
+
+def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_DIR):
+	channels = wanted_picons(e2dir)
+	if not channels:
+		raise UpdaterError("W bukietach nie ma kanałów. Najpierw zainstaluj listę kanałów.")
+	mount = _mount_of(dest_dir)
+	if mount.startswith("/media/") and not os.path.ismount(mount):
+		raise UpdaterError("Nośnik %s nie jest podłączony. Zmień katalog pikon w ustawieniach." % mount)
+	wanted = set()
+	for name in channels:
+		wanted.update(picon_variants(name))
+
+	progress("Szukanie najnowszych pikon (picons/picons)…")
+	release = find_picon_release(size, style)
+	needed = int(release["size"] * 2.2) if release["size"] else 400 * 1048576
+	work = pick_workdir(needed)
+	ipk = os.path.join(work, "picons.ipk")
+	try:
+		def dl(done, total):
+			if total:
+				progress("Pobieranie pikon %s: %d%% (%d MB)" % (release["tag"][:10], done * 100 // total, total // 1048576))
+			else:
+				progress("Pobieranie pikon: %d MB" % (done // 1048576))
+		download(release["url"], ipk, dl, timeout=90)
+		progress("Rozpakowywanie pakietu pikon…")
+		data = extract_ipk_data(ipk, work)
+		_silent_remove(ipk)
+		installed = extract_matching_picons(data, wanted, dest_dir, progress)
+	finally:
+		shutil.rmtree(work, ignore_errors=True)
+
+	removed = 0
+	if clean:
+		for fn in os.listdir(dest_dir):
+			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in installed:
+				_silent_remove(os.path.join(dest_dir, fn))
+				removed += 1
+	matched = sum(1 for n in channels if any(v in installed for v in picon_variants(n)))
+	return {
+		"channels": len(channels),
+		"matched": matched,
+		"files": len(installed),
+		"removed": removed,
+		"tag": release["tag"],
+		"dest": dest_dir,
+	}
+
+
+def _mount_of(path):
+	parts = os.path.abspath(path).split("/")
+	return "/".join(parts[:3]) if len(parts) > 2 else path
+
+
+# --------------------------------------------------------------------------- skórka TvSat
+
+SKIN_IPK_RE = re.compile(r"^enigma2-plugin-skins-tvsat_([0-9][0-9.]*)_all\.ipk$")
+
+
+def latest_skin():
+	names = []
+	try:
+		entries = json.loads(http_get(SKIN_API, 30).decode("utf-8"))
+		names = [e.get("name", "") for e in entries if isinstance(e, dict)]
+	except Exception:
+		pass
+	candidates = [(version_tuple(m.group(1)), m.group(1), n) for n in names for m in [SKIN_IPK_RE.match(n)] if m]
+	if candidates:
+		_, version, name = max(candidates)
+	else:
+		version = http_get(SKIN_RAW + "TvSat/VERSION", 30).decode("utf-8", "ignore").strip()
+		if not re.match(r"^[0-9][0-9.]*$", version):
+			raise UpdaterError("Nie udało się ustalić wersji skórki TvSat.")
+		name = "%s_%s_all.ipk" % (SKIN_PKG, version)
+	return {
+		"version": version,
+		"url": SKIN_RAW + "packages/" + name,
+		"installed": opkg_installed_version(SKIN_PKG),
+	}
+
+
+def opkg_install_cmd(url, tmpname, reinstall=False):
+	tmp = "/tmp/" + tmpname
+	force = " --force-reinstall" if reinstall else ""
+	return ("wget -T 90 -O %s '%s' && opkg install%s %s; RC=$?; rm -f %s; exit $RC"
+		% (tmp, url, force, tmp, tmp))
+
+
+# --------------------------------------------------------------------------- OSCam
+
+def parse_oscam_installer(script, arch):
+	"""Odczytuje z install.sh paczkę dla danej architektury. Zwraca dict albo zgłasza UpdaterError."""
+	in_case = False
+	patterns = None
+	tag = asset = fail = None
+	for raw in script.splitlines():
+		line = raw.strip()
+		if re.match(r'^case\s+"?\$ARCH"?\s+in', line):
+			in_case = True
+			continue
+		if not in_case:
+			continue
+		if line == "esac":
+			break
+		m = re.match(r"^([^\s()=]+)\)\s*$", line)
+		if m and patterns is None:
+			patterns = m.group(1).split("|")
+			tag = asset = fail = None
+			continue
+		if patterns is None:
+			continue
+		m = re.match(r"^(TAG|ASSET)=(\S+)$", line)
+		if m:
+			value = m.group(2).strip("\"'")
+			if m.group(1) == "TAG":
+				tag = value
+			else:
+				asset = value
+			continue
+		m = re.match(r'^fail\s+"(.*)"', line)
+		if m:
+			fail = m.group(1).replace("$ARCH", arch)
+		if line.endswith(";;"):
+			if any(fnmatch.fnmatch(arch, p) for p in patterns):
+				if tag and asset:
+					version = re.search(r"_(\d+(?:\.\d+)+)", asset)
+					return {
+						"tag": tag,
+						"asset": asset,
+						"version": version.group(1) if version else "",
+						"url": "https://github.com/%s/releases/download/%s/%s" % (OSCAM_REPO, tag, asset),
+					}
+				raise UpdaterError(fail or "Brak paczki OSCam dla architektury %s." % arch)
+			patterns = None
+	raise UpdaterError("Brak paczki OSCam dla architektury %s." % arch)
+
+
+def oscam_status(arch=None):
+	arch = arch or os.uname()[4]
+	script = http_get(OSCAM_INSTALL_URL, 30).decode("utf-8", "ignore")
+	result = {"arch": arch, "installed": opkg_installed_version(OSCAM_PKG), "plan": None, "error": None}
+	try:
+		result["plan"] = parse_oscam_installer(script, arch)
+	except UpdaterError as err:
+		result["error"] = str(err)
+	return result
+
+
+def oscam_install_cmd():
+	return ("wget -T 90 -O /tmp/oscam-install.sh '%s' && sh /tmp/oscam-install.sh; RC=$?; rm -f /tmp/oscam-install.sh; exit $RC"
+		% OSCAM_INSTALL_URL)
+
+
+def oscam_update_cmd(plan):
+	"""Aktualizacja już zainstalowanego OSCam Stability: SHA256 + kopia konfiguracji + opkg."""
+	tmp = "/tmp/" + plan["asset"]
+	return "\n".join([
+		"set -e",
+		"wget -T 90 -O %s '%s'" % (tmp, plan["url"]),
+		"wget -T 90 -O %s.sha256 '%s.sha256'" % (tmp, plan["url"]),
+		"if [ \"$(awk 'NR==1{print $1}' %s.sha256)\" != \"$(sha256sum %s | awk '{print $1}')\" ]; then echo 'SHA256 niezgodne - przerwano'; rm -f %s %s.sha256; exit 1; fi" % (tmp, tmp, tmp, tmp),
+		"echo 'SHA256 OK'",
+		"mkdir -p /root/oscam-stability-backup",
+		"for d in /etc/tuxbox/config /etc/tuxbox/config/oscam* /etc/oscam; do if [ -f \"$d/oscam.conf\" ]; then tar -czf \"/root/oscam-stability-backup/config$(echo $d | tr / _)-$(date +%Y%m%d-%H%M%S).tar.gz\" -C / \"${d#/}\"; echo \"Kopia konfiguracji: $d\"; fi; done",
+		"opkg install %s" % tmp,
+		"rm -f %s %s.sha256" % (tmp, tmp),
+	])
+
+
+# --------------------------------------------------------------------------- samoaktualizacja
+
+def latest_plugin():
+	name = http_get(PLUGIN_RAW + "packages/LATEST", 30).decode("utf-8", "ignore").strip()
+	m = re.match(r"^%s_([0-9.]+)_all\.ipk$" % re.escape(PLUGIN_PKG), name)
+	if not m:
+		raise UpdaterError("Nieprawidłowy plik packages/LATEST w repozytorium wtyczki.")
+	return {"version": m.group(1), "url": PLUGIN_RAW + "packages/" + name,
+		"newer": version_tuple(m.group(1)) > version_tuple(VERSION)}

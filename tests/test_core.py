@@ -1,0 +1,304 @@
+# -*- coding: utf-8 -*-
+"""Testy logiki wtyczki bez dekodera: python3 -m unittest discover -s tests"""
+import io
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "src", "usr", "lib", "enigma2", "python", "Plugins", "Extensions", "E2Aktualizator"))
+import core  # noqa: E402
+
+OSCAM_INSTALL_SH = os.path.join(HERE, "data", "oscam-install.sh")
+REAL_PICON_IPK = os.environ.get("E2AKT_REAL_PICON_IPK")  # opcjonalny test na prawdziwym pakiecie picons/picons
+
+
+def make_ar(path, members):
+	with open(path, "wb") as f:
+		f.write(b"!<arch>\n")
+		for name, data in members:
+			header = "%-16s%-12s%-6s%-6s%-8s%-10s`\n" % (name + "/", 0, 0, 0, "100644", len(data))
+			f.write(header.encode("ascii"))
+			f.write(data)
+			if len(data) % 2:
+				f.write(b"\n")
+
+
+def make_picon_ipk(path, mode="gz"):
+	buf = io.BytesIO()
+	with tarfile.open(fileobj=buf, mode="w:" + mode) as tar:
+		def add_dir(name):
+			ti = tarfile.TarInfo(name)
+			ti.type = tarfile.DIRTYPE
+			tar.addfile(ti)
+
+		def add_file(name, data):
+			ti = tarfile.TarInfo(name)
+			ti.size = len(data)
+			tar.addfile(ti, io.BytesIO(data))
+
+		def add_link(name, target, hard=False):
+			ti = tarfile.TarInfo(name)
+			ti.type = tarfile.LNKTYPE if hard else tarfile.SYMTYPE
+			ti.linkname = target
+			tar.addfile(ti)
+
+		add_dir("./picon/")
+		# symlinki przed plikami docelowymi – jak w picons/picons
+		add_link("./picon/1_0_1_1B1D_C88_13E_820000_0_0_0.png", "logos/tvp1.png")
+		add_link("./picon/1_0_1_3DD3_640_13E_820000_0_0_0.png", "logos/alias.png")  # łańcuch dowiązań
+		add_link("./picon/1_0_1_9999_1_1_C00000_0_0_0.png", "logos/obcy.png")      # spoza listy
+		add_dir("./picon/logos/")
+		add_link("./picon/logos/alias.png", "polsat.png")
+		add_file("./picon/logos/tvp1.png", b"PNG-TVP1")
+		add_file("./picon/logos/polsat.png", b"PNG-POLSAT")
+		add_file("./picon/logos/obcy.png", b"PNG-OBCY")
+		add_file("./picon/1_0_1_2_3_4_C00000_0_0_0.png", b"PNG-REGULAR")
+		add_link("./picon/1_0_1_5_3_4_C00000_0_0_0.png", "./picon/1_0_1_2_3_4_C00000_0_0_0.png", hard=True)
+	make_ar(path, [("debian-binary", b"2.0\n"), ("control.tar.gz", b"x"), ("data.tar." + mode, buf.getvalue())])
+
+
+BOUQUET = """#NAME Polskie
+#SERVICE 1:64:1:0:0:0:0:0:0:0::--- znacznik ---
+#DESCRIPTION --- znacznik ---
+#SERVICE 1:0:19:1B1D:C88:13E:820000:0:0:0:
+#SERVICE 1:0:19:3dd3:640:13e:820000:0:0:0:
+#SERVICE 1:0:1:2:3:4:C00000:0:0:0:
+#SERVICE 1:0:16:5:3:4:C00000:0:0:0:
+#SERVICE 1:0:1:7777:1:1:C00000:0:0:0:
+#SERVICE 1:134:1:0:0:0:0:0:0:0:FROM BOUQUET "alternatives.x.tv" ORDER BY bouquet
+#SERVICE 4097:0:1:0:0:0:0:0:0:0:http%3a//example/stream:IPTV
+"""
+
+
+class ChannelListPage(unittest.TestCase):
+	HTML = """
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/10/hb.zip">HB</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/11/hb.zip">HB</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/11/dual.zip">Dual</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/11/dual-1.zip">Dual poprawiona</a>
+	<a href="/wp-content/uploads/2026/10/8x1.zip">8x1</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/10/Bzyk83Downloader.zip">plugin</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2025/12/novalista.zip">nowa</a>
+	"""
+
+	def test_newest_per_list(self):
+		lists = core.parse_channel_lists(self.HTML)
+		by = {x["name"]: x for x in lists}
+		self.assertEqual([x["name"] for x in lists], ["hb", "dual", "8x1", "novalista"])
+		self.assertEqual(by["hb"]["url"], "https://enigma2.hswg.pl/wp-content/uploads/2026/11/hb.zip")
+		self.assertEqual(by["dual"]["url"], "https://enigma2.hswg.pl/wp-content/uploads/2026/11/dual-1.zip")
+		self.assertEqual(by["8x1"]["url"], "https://enigma2.hswg.pl/wp-content/uploads/2026/10/8x1.zip")
+		self.assertEqual(by["hb"]["stamp"], "2026-11")
+		self.assertEqual(by["novalista"]["label"], "novalista")
+		self.assertNotIn("bzyk83downloader", by)
+
+
+class ChannelListInstall(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.mkdtemp()
+		self.e2 = os.path.join(self.tmp, "enigma2")
+		self.tux = os.path.join(self.tmp, "tuxbox")
+		self.bak = os.path.join(self.tmp, "backup")
+		os.makedirs(self.e2)
+		for name in ("lamedb", "lamedb5", "bouquets.tv", "userbouquet.stary.tv", "settings"):
+			with open(os.path.join(self.e2, name), "w") as f:
+				f.write("stare")
+
+	def tearDown(self):
+		shutil.rmtree(self.tmp)
+
+	def make_zip(self):
+		path = os.path.join(self.tmp, "dual.zip")
+		with zipfile.ZipFile(path, "w") as z:
+			root = "Bzyk83 Dual 26.11.2026/"
+			z.writestr(root + "lamedb", "eDVB services /4/\n")
+			z.writestr(root + "bouquets.tv", '#NAME User - bouquets (TV)\n#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.pl.tv" ORDER BY bouquet\n#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.brak.tv" ORDER BY bouquet\n')
+			z.writestr(root + "bouquets.radio", "#NAME Radio\n")
+			z.writestr(root + "userbouquet.pl.tv", BOUQUET)
+			z.writestr(root + "satellites.xml", "<satellites/>")
+			z.writestr(root + "README.txt", "opis")
+			z.writestr("__MACOSX/" + root + "._lamedb", "smieci")
+		return path
+
+	def test_install_replaces_old_list(self):
+		res = core.install_channel_list(self.make_zip(), self.e2, self.tux, self.bak)
+		files = sorted(os.listdir(self.e2))
+		self.assertEqual(files, ["bouquets.radio", "bouquets.tv", "lamedb", "settings", "userbouquet.pl.tv"])
+		self.assertEqual(res["bouquets"], 2)
+		self.assertEqual(res["missing"], ["userbouquet.brak.tv"])
+		self.assertEqual(res["channels"], 5)
+		self.assertTrue(res["satellites"])
+		self.assertTrue(os.path.isfile(os.path.join(self.tux, "satellites.xml")))
+		with tarfile.open(res["backup"]) as t:
+			names = sorted(t.getnames())
+		self.assertIn("enigma2/lamedb5", names)
+		self.assertIn("enigma2/userbouquet.stary.tv", names)
+		self.assertNotIn("enigma2/settings", names)
+		# ponowna instalacja tego samego satellites.xml nie wymaga restartu
+		self.assertFalse(core.install_channel_list(self.make_zip(), self.e2, self.tux, self.bak)["satellites"])
+
+	def test_rejects_zip_without_list(self):
+		path = os.path.join(self.tmp, "zly.zip")
+		with zipfile.ZipFile(path, "w") as z:
+			z.writestr("plugin/plugin.py", "x")
+		with self.assertRaises(core.UpdaterError):
+			core.install_channel_list(path, self.e2, self.tux, self.bak)
+		self.assertTrue(os.path.isfile(os.path.join(self.e2, "lamedb5")))
+
+
+class Picons(unittest.TestCase):
+	def setUp(self):
+		self.tmp = tempfile.mkdtemp()
+		self.e2 = os.path.join(self.tmp, "enigma2")
+		os.makedirs(self.e2)
+		with open(os.path.join(self.e2, "userbouquet.pl.tv"), "w") as f:
+			f.write(BOUQUET)
+
+	def tearDown(self):
+		shutil.rmtree(self.tmp)
+
+	def test_names_and_variants(self):
+		self.assertEqual(core.picon_name("1:0:19:1b1d:C88:13E:820000:0:0:0:"), "1_0_19_1B1D_C88_13E_820000_0_0_0")
+		self.assertIsNone(core.picon_name("1:64:1:0:0:0:0:0:0:0:"))
+		self.assertIsNone(core.picon_name("1:134:1:0:0:0:0:0:0:0:FROM BOUQUET"))
+		self.assertIsNone(core.picon_name("4097:0:1:0:0:0:0:0:0:0:http"))
+		self.assertEqual(core.picon_variants("1_0_19_1B1D_C88_13E_820001_0_0_0"), [
+			"1_0_19_1B1D_C88_13E_820001_0_0_0",
+			"1_0_19_1B1D_C88_13E_820000_0_0_0",
+			"1_0_1_1B1D_C88_13E_820000_0_0_0",
+		])
+		self.assertEqual(core.picon_variants("4097_0_19_1_2_3_C00000_0_0_0")[-1], "1_0_1_1_2_3_C00000_0_0_0")
+		self.assertEqual(len(core.wanted_picons(self.e2)), 5)
+
+	def _run(self, mode):
+		ipk = os.path.join(self.tmp, "p.ipk")
+		make_picon_ipk(ipk, mode)
+		work = os.path.join(self.tmp, "work")
+		os.makedirs(work)
+		data = core.extract_ipk_data(ipk, work)
+		wanted = set()
+		for n in core.wanted_picons(self.e2):
+			wanted.update(core.picon_variants(n))
+		dest = os.path.join(self.tmp, "picon-" + mode)
+		got = core.extract_matching_picons(data, wanted, dest)
+		self.assertEqual(sorted(got), [
+			"1_0_1_1B1D_C88_13E_820000_0_0_0",
+			"1_0_1_2_3_4_C00000_0_0_0",
+			"1_0_1_3DD3_640_13E_820000_0_0_0",
+			"1_0_1_5_3_4_C00000_0_0_0",
+		])
+		def read(name):
+			with open(os.path.join(dest, name + ".png"), "rb") as f:
+				return f.read()
+		self.assertEqual(read("1_0_1_1B1D_C88_13E_820000_0_0_0"), b"PNG-TVP1")
+		self.assertEqual(read("1_0_1_3DD3_640_13E_820000_0_0_0"), b"PNG-POLSAT")
+		self.assertEqual(read("1_0_1_5_3_4_C00000_0_0_0"), b"PNG-REGULAR")
+		self.assertFalse(any(os.path.islink(os.path.join(dest, f)) for f in os.listdir(dest)))
+
+	def test_extract_gz(self):
+		self._run("gz")
+
+	def test_extract_xz(self):
+		self._run("xz")
+
+	def test_extract_xz_without_python_lzma(self):
+		orig = core.tarfile.open
+
+		def fake_open(*args, **kwargs):
+			if kwargs.get("mode") == "r|*":
+				raise tarfile.CompressionError("brak lzma")
+			return orig(*args, **kwargs)
+		core.tarfile.open = fake_open
+		try:
+			self._run("xz")
+		finally:
+			core.tarfile.open = orig
+
+	def test_update_picons_end_to_end(self):
+		ipk = os.path.join(self.tmp, "remote.ipk")
+		make_picon_ipk(ipk, "gz")
+		dest = os.path.join(self.tmp, "picon")
+		os.makedirs(dest)
+		open(os.path.join(dest, "1_0_1_DEAD_1_1_C00000_0_0_0.png"), "w").close()
+		open(os.path.join(dest, "moja_nazwa.png"), "w").close()
+		orig = core.find_picon_release
+		core.find_picon_release = lambda size, style: {"tag": "2026-11-21--01-40-43", "url": "file://" + ipk, "size": os.path.getsize(ipk)}
+		try:
+			res = core.update_picons(dest, "220x132-190x102", "light.on.transparent", clean=True, e2dir=self.e2)
+		finally:
+			core.find_picon_release = orig
+		self.assertEqual((res["channels"], res["matched"], res["files"], res["removed"]), (5, 4, 4, 1))
+		self.assertTrue(os.path.exists(os.path.join(dest, "moja_nazwa.png")))
+
+	@unittest.skipUnless(REAL_PICON_IPK, "ustaw E2AKT_REAL_PICON_IPK=ścieżka do pakietu picons/picons")
+	def test_real_package(self):
+		work = os.path.join(self.tmp, "work")
+		os.makedirs(work)
+		data = core.extract_ipk_data(REAL_PICON_IPK, work)
+		refs = ["1:0:19:1B1D:C88:13E:820000:0:0:0:", "1:0:1:141A:5DC:13E:820000:0:0:0:"]
+		wanted = set()
+		for r in refs:
+			wanted.update(core.picon_variants(core.picon_name(r)))
+		got = core.extract_matching_picons(data, wanted, os.path.join(self.tmp, "real"))
+		self.assertIn("1_0_1_141A_5DC_13E_820000_0_0_0", got)
+		for name in got:
+			with open(os.path.join(self.tmp, "real", name + ".png"), "rb") as f:
+				self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+
+
+class Oscam(unittest.TestCase):
+	def setUp(self):
+		with open(OSCAM_INSTALL_SH) as f:
+			self.script = f.read()
+
+	def test_armv7(self):
+		plan = core.parse_oscam_installer(self.script, "armv7l")
+		self.assertEqual(plan["tag"], "h11s-armv7-preview-1")
+		self.assertEqual(plan["version"], "1.3.0")
+		self.assertTrue(plan["url"].endswith("/releases/download/h11s-armv7-preview-1/oscam-stability_1.3.0_armv7-static-preview.ipk"))
+
+	def test_arm64_and_other(self):
+		with self.assertRaisesRegex(core.UpdaterError, "ARM64"):
+			core.parse_oscam_installer(self.script, "aarch64")
+		with self.assertRaisesRegex(core.UpdaterError, "mips"):
+			core.parse_oscam_installer(self.script, "mips")
+
+	def test_update_script_is_valid_shell(self):
+		plan = core.parse_oscam_installer(self.script, "armv7l")
+		for cmd in (core.oscam_update_cmd(plan), core.oscam_install_cmd(), core.opkg_install_cmd("https://x/y.ipk", "y.ipk", True)):
+			path = os.path.join(tempfile.gettempdir(), "e2akt-sh-test.sh")
+			with open(path, "w") as f:
+				f.write(cmd)
+			self.assertEqual(os.system("sh -n " + path), 0, cmd)
+
+
+class Opkg(unittest.TestCase):
+	def test_status(self):
+		with tempfile.NamedTemporaryFile("w", delete=False) as f:
+			f.write("Package: inny\nVersion: 1\nStatus: install ok installed\n\n"
+				"Package: enigma2-plugin-skins-tvsat\nVersion: 0.6.7\nStatus: install ok installed\n\n")
+		try:
+			self.assertEqual(core.opkg_installed_version("enigma2-plugin-skins-tvsat", (f.name,)), "0.6.7")
+			self.assertIsNone(core.opkg_installed_version("brak", (f.name,)))
+		finally:
+			os.remove(f.name)
+
+	def test_latest_skin_from_api(self):
+		orig = core.http_get
+		core.http_get = lambda url, timeout=60: (b'[{"name":"enigma2-plugin-skins-tvsat_0.6.9_all.ipk"},'
+			b'{"name":"enigma2-plugin-skins-tvsat_0.6.10_all.ipk"},{"name":"TvSat-0.6.10.tar.gz"}]')
+		try:
+			info = core.latest_skin()
+		finally:
+			core.http_get = orig
+		self.assertEqual(info["version"], "0.6.10")
+		self.assertTrue(info["url"].endswith("/packages/enigma2-plugin-skins-tvsat_0.6.10_all.ipk"))
+
+
+if __name__ == "__main__":
+	unittest.main()
