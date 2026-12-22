@@ -211,7 +211,8 @@ def opkg_installed_version(package, status_files=("/var/lib/opkg/status", "/usr/
 
 LINK_RE = re.compile(
 	r"(?:https?://(?:www\.)?enigma2\.hswg\.pl)?/wp-content/uploads/(\d{4})/(\d{2})/([A-Za-z0-9_.\-]+)\.zip", re.I)
-LIST_EXCLUDE = ("downloader", "plugin", "picon", "kodi", "s4a")
+# „userbouquet.*.zip” na stronie to pojedynczy bukiet, a nie pełna lista z lamedb
+LIST_EXCLUDE = ("downloader", "plugin", "picon", "kodi", "s4a", "userbouquet")
 LIST_FILE_RE = re.compile(r"^(lamedb5?|bouquets\.(tv|radio)|userbouquet\..+|alternatives\..+|blacklist|whitelist)$", re.I)
 OLD_LIST_RE = re.compile(r"^(lamedb5?|bouquets\.(tv|radio)|userbouquet\..+\.(tv|radio)|alternatives\..+\.(tv|radio))$")
 

@@ -112,6 +112,7 @@ class ChannelListPage(unittest.TestCase):
 	<a href="/wp-content/uploads/2026/10/8x1.zip">8x1</a>
 	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/10/Bzyk83Downloader.zip">plugin</a>
 	<a href="https://enigma2.hswg.pl/wp-content/uploads/2025/12/novalista.zip">nowa</a>
+	<a href="https://enigma2.hswg.pl/wp-content/uploads/2026/07/userbouquet.skyde_icam.zip">bukiet</a>
 	"""
 
 	def test_newest_per_list(self):
