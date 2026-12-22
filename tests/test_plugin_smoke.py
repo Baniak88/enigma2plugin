@@ -219,6 +219,19 @@ class PluginSmoke(unittest.TestCase):
 		screen.choose()
 		self.assertEqual(screen.closed, ("skorka",))
 
+	def test_live_names_skip_custom_and_unknown(self):
+		core, original = self.core, self.core.bouquet_channels
+		core.bouquet_channels = lambda: dict((k, {"names": [], "custom": c, "ref": "1:0:1:%s:1:1:1:0:0:0:" % k}) for k, c in (("A", False), ("B", True), ("C", False)))
+		names = {"A": "FilmMania", "B": "X", "C": "<n/a>"}
+		enigma = sys.modules["enigma"]
+		enigma.eServiceReference = lambda s: s
+		info = types.SimpleNamespace(getName=lambda ref: names[ref.split(":")[3]])
+		enigma.eServiceCenter = types.SimpleNamespace(getInstance=lambda: types.SimpleNamespace(info=lambda ref: info))
+		try:
+			self.assertEqual(self.plugin.live_names(), {"A": "FilmMania"})
+		finally:
+			core.bouquet_channels = original
+
 	def test_progress_bar_follows_percent(self):
 		screen = self.plugin.E2Aktualizator(Session([]))
 		screen.progress("Pobieranie pikon SRP: 42% z 27 MB")
@@ -235,7 +248,7 @@ class PluginSmoke(unittest.TestCase):
 		core.find_picon_release = lambda s, st: {"tag": "2026-11-21--01", "size": 1, "url": "u"}
 		core.wanted_picons = lambda e2dir=None: {"1_0_1_1_1_1_1_0_0_0"}
 		core.update_picons = lambda *a: {"tag": "2026-11-21", "dest": "/p", "matched": 9, "channels": 10, "files": 9, "removed": 0,
-			"srp": 8, "snp": 1, "missing": 1, "missing_names": ["Kanał X"], "report": "/r.txt"}
+			"srp": 8, "snp": 1, "fixed": 0, "missing": 1, "missing_names": ["Kanał X"], "report": "/r.txt"}
 		core.latest_skin = lambda: {"version": "0.6.8", "url": "u", "installed": None}
 		core.opkg_installed_version = lambda pkg: "1.3.0"
 		core.oscam_status = lambda: {"arch": "armv7l", "installed": None, "plan": {"version": "1.3.0"}, "error": None}

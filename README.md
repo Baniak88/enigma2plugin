@@ -22,7 +22,7 @@ wget -qO- https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/installe
 albo ręcznie:
 
 ```sh
-wget -O /tmp/e2akt.ipk https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/packages/enigma2-plugin-extensions-e2aktualizator_1.3.0_all.ipk
+wget -O /tmp/e2akt.ipk https://raw.githubusercontent.com/Baniak88/enigma2plugin/main/packages/enigma2-plugin-extensions-e2aktualizator_1.3.1_all.ipk
 opkg install /tmp/e2akt.ipk
 ```
 
@@ -62,11 +62,12 @@ Strona Bzyk83 nie udostępnia pikon, dlatego wtyczka korzysta z najnowszego wyda
 
 1. **Po numerze usługi (SRP)** – pakiet `srp-full` (ok. 27 MB dla 220×132, 14 MB dla 100×60), z tymi samymi zamiennikami, których szuka OpenATV (typ usługi 1, przestrzeń nazw bez podsieci).
 2. **Brakujące po nazwie kanału** – pakiet `utf8snp-full`. Nazwy kanałów pochodzą z `lamedb`/`lamedb5` i opisów w bukietach, a dopasowanie odtwarza algorytm OpenATV (np. „TVN 7” → `tvn 7` / `tvn7`, „Canal+ Sport 2 HD” → `canalplussport2`). Znalezione logo zapisywane jest pod numerem usługi danego kanału. Pomaga zwłaszcza przy kanałach, które zmieniły transponder lub numer usługi.
-3. **Raport** – kanały, dla których nadal nie ma logo, trafiają do `e2aktualizator-brakujace-pikony.txt` (na `/media/hdd`, bez dysku w `/home/root`): nazwa kanału, nazwa pliku pikony do wgrania i bukiet. Raport otwiera pozycja **Kanały bez pikon**. Pikonę możesz wgrać pod podaną nazwą albo zgłosić kanał w picons/picons.
+3. **Kontrola logo** – numery usług bywają przejmowane przez nowe kanały, a w pakiecie zostaje stare przypisanie (np. KINO POLSKA HD → TeenNick). Gdy logo z pakietu nie pasuje do nazwy kanału, wtyczka bierze logo po nazwie. Używa nazw znanych dekoderowi, więc jeśli nadawca zmienił nazwę kanału, włącz go raz i pobierz pikony ponownie.
+4. **Raport** – kanały, dla których nadal nie ma logo, trafiają do `e2aktualizator-brakujace-pikony.txt` (na `/media/hdd`, bez dysku w `/home/root`): nazwa kanału, nazwa pliku pikony do wgrania i bukiet. Raport otwiera pozycja **Kanały bez pikon**. Pikonę możesz wgrać pod podaną nazwą albo zgłosić kanał w picons/picons.
 
 Dowiązania z pakietów zamieniane są na zwykłe pliki, więc pikony działają także na FAT32 (pendrive).
 
-Ustawienia: katalog (`/usr/share/enigma2/picon`, `/media/hdd/picon`, `/media/usb/picon`, `/media/mmc/picon`), rozmiar, styl tła, dopełnianie po nazwie (domyślnie włączone) i opcjonalne usuwanie pikon SRP spoza listy (pikony z nazwami kanałów zostają). Pliki tymczasowe trafiają na dysk/USB, a bez nich do `/tmp`.
+Ustawienia: katalog (`/usr/share/enigma2/picon`, `/media/hdd/picon`, `/media/usb/picon`, `/media/mmc/picon`), rozmiar, styl tła, sprawdzanie i dopełnianie po nazwie (domyślnie włączone) i opcjonalne usuwanie pikon SRP spoza listy (pikony z nazwami kanałów zostają). Pliki tymczasowe trafiają na dysk/USB, a bez nich do `/tmp`.
 
 ### Skórka TvSat
 Wtyczka odczytuje najnowszy `enigma2-plugin-skins-tvsat_*_all.ipk` z katalogu `packages/` repozytorium skórki i instaluje go przez `opkg` w oknie konsoli. Potem proponuje ustawienie `TvSat/skin.xml` jako aktywnej skórki i restart GUI. Wariant Standard / Duże napisy wybierasz we wtyczce **TvSat — wygląd**.

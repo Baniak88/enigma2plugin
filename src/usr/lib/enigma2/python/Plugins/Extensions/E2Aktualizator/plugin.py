@@ -42,7 +42,7 @@ cfg.picony_po_liscie = ConfigYesNo(default=True)
 cfg.oscam_port = ConfigSelection(default="83", choices=[("83", "83"), ("8888", "8888"), ("8080", "8080"), ("16002", "16002")])
 cfg.extmenu = ConfigYesNo(default=True)
 cfg.autocheck = ConfigYesNo(default=True)
-cfg.picon_tag = ConfigText(default="", fixed_size=False)   # „wydanie|rozmiar|styl|katalog” ostatniego pobrania
+cfg.picon_tag = ConfigText(default="", fixed_size=False)   # „wydanie|v2|rozmiar|styl|katalog” ostatniego pobrania
 
 WIDTH = getDesktop(0).size().width()
 
@@ -53,7 +53,7 @@ MENU = [
 	("lista", "Lista kanałów Bzyk83", "Bukiety i satelity z najnowszego pliku",
 		"Wybierasz konfigurację satelitów, a wtyczka pobiera najnowszy plik. Obecne bukiety trafiają do kopii zapasowej."),
 	("picony", "Pikony do listy kanałów", "Tylko kanały z Twoich bukietów",
-		"Najpierw dopasowanie po numerze usługi (SRP), brakujące po nazwie kanału. Na końcu powstaje raport kanałów bez logo."),
+		"Dopasowanie po numerze usługi (SRP), a brakujące i niezgodne z nazwą po nazwie kanału. Na końcu powstaje raport kanałów bez logo."),
 	("raport", "Kanały bez pikon", "Raport z ostatniego pobierania",
 		"Kanały, dla których nadal nie ma pikony, z nazwą pliku do wgrania i bukietem."),
 	("skorka", "Skórka TvSat", "Instalacja i włączenie skórki",
@@ -86,13 +86,31 @@ def state_columns(result):
 
 
 def picon_signature(tag):
-	return "|".join((tag, cfg.picon_size.value, cfg.picon_style.value, cfg.picon_dir.value))
+	# v2: dobór z kontrolą nazwy – pikony pobrane starszą wtyczką wymagają ponownego pobrania
+	return "|".join((tag, "v2", cfg.picon_size.value, cfg.picon_style.value, cfg.picon_dir.value))
 
 
 def picon_installed():
 	"""Data ostatnio pobranego wydania, o ile rozmiar, styl i katalog są te same co teraz."""
 	tag = cfg.picon_tag.value.split("|")[0]
 	return tag[:10] if tag and cfg.picon_tag.value == picon_signature(tag) else ""
+
+
+def live_names():
+	"""Nazwy kanałów z pamięci dekodera – po zmianie nazwy przez nadawcę są nowsze niż w plikach listy."""
+	from enigma import eServiceCenter, eServiceReference
+	center = eServiceCenter.getInstance()
+	names = {}
+	for name, channel in core.bouquet_channels().items():
+		if not channel["ref"].startswith("1:"):
+			continue
+		ref = eServiceReference(":".join(channel["ref"].split(":")[:10]) + ":")
+		info = center.info(ref)
+		live = info and info.getName(ref)
+		# nazwa nadana w bukiecie (#DESCRIPTION) jest tą, którą widać na liście
+		if live and live.strip("<>()").lower() not in ("n/a", "na", "") and not channel["custom"]:
+			names[name] = live
+	return names
 
 
 class SourceCheck(object):
@@ -415,8 +433,13 @@ class E2Aktualizator(SourceCheck, Screen):
 	def _piconStart(self, answer):
 		if not answer:
 			return self.stopQueue()
+		try:
+			names = live_names()   # eServiceCenter tylko w głównym wątku
+		except Exception as err:
+			print("[E2Aktualizator] live names: %s" % err)
+			names = {}
 		self.runBg(core.update_picons, self._piconsDone, cfg.picon_dir.value, cfg.picon_size.value,
-			cfg.picon_style.value, cfg.picon_clean.value, self.progress, core.E2_DIR, cfg.picon_snp.value)
+			cfg.picon_style.value, cfg.picon_clean.value, self.progress, core.E2_DIR, cfg.picon_snp.value, None, names)
 
 	def do_raport(self):
 		path = core.default_report_path()
@@ -437,8 +460,8 @@ class E2Aktualizator(SourceCheck, Screen):
 		configfile.save()
 		self.markInstalled("picony", res["tag"][:10], res["tag"][:10])
 		self.setStatus("Pikony: %d z %d kanałów" % (res["matched"], res["channels"]))
-		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopełnione po nazwie: %d" % (
-			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["srp"], res["snp"])
+		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopełnione po nazwie: %d\n• poprawione (logo innego kanału): %d" % (
+			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["srp"], res["snp"], res["fixed"])
 		if res["removed"]:
 			text += "\nUsunięto nieużywanych: %d" % res["removed"]
 		if res["missing"]:
@@ -565,8 +588,8 @@ class E2AktSettings(ConfigListScreen, Screen):
 				"220×132 dla skórek Full HD. 100×60 zajmuje najmniej miejsca."),
 			getConfigListEntry("Styl pikon", cfg.picon_style,
 				"Jasne logo pasuje do ciemnych skórek, np. TvSat. Ciemne logo do jasnych."),
-			getConfigListEntry("Dopełniaj pikony po nazwie kanału", cfg.picon_snp,
-				"Gdy nie ma pikony dla numeru usługi, wtyczka szuka logo po nazwie kanału. Wymaga drugiego pobrania."),
+			getConfigListEntry("Sprawdzaj pikony po nazwie kanału", cfg.picon_snp,
+				"Uzupełnia brakujące pikony i poprawia logo, które należy do innego kanału. Wymaga drugiego pobrania."),
 			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean,
 				"Kasuje pikony kanałów, których nie ma w bukietach. Pikony zapisane pod nazwą kanału zostają."),
 			getConfigListEntry("Proponuj pikony po zmianie listy", cfg.picony_po_liscie,

@@ -23,7 +23,7 @@ import unicodedata
 import zipfile
 from urllib.request import Request, urlopen
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
 
 E2_DIR = "/etc/enigma2"
@@ -464,12 +464,14 @@ def bouquet_channels(e2dir=E2_DIR):
 			name = picon_name(ref)
 			if not name:
 				continue
-			entry = channels.setdefault(name, {"names": [], "ref": ref.split(":http")[0][:60], "bouquet": os.path.basename(path)})
+			entry = channels.setdefault(name, {"names": [], "custom": False, "ref": ref.split(":http")[0][:60], "bouquet": os.path.basename(path)})
 			fields = ref.split(":")
 			if len(fields) > 10 and fields[-1].strip() and not fields[-1].startswith("http"):
 				entry["names"].append(fields[-1].strip())
+				entry["custom"] = True
 			if i + 1 < len(lines) and lines[i + 1].startswith("#DESCRIPTION"):
 				entry["names"].append(lines[i + 1][12:].strip(": ").strip())
+				entry["custom"] = True
 			if lamedb is None:
 				lamedb = lamedb_names(e2dir)
 			f = name.split("_")
@@ -494,6 +496,45 @@ def snp_candidates(service_name):
 	strip = lambda x: re.sub(r"(fhd|uhd|hd|sd|4k)$", "", x).strip()
 	out = [name, legacy, strip(name), strip(legacy)]
 	return [x for x in dict.fromkeys(out) if x]
+
+
+def _logo_key(text):
+	"""Uproszczona nazwa do porównań: małe litery i cyfry, bez „HD”/„TV” na końcu."""
+	text = unicodedata.normalize("NFKD", text.lower().replace("ł", "l"))
+	key = re.sub("[^a-z0-9]", "", text.replace("&", "and").replace("+", "plus"))
+	while True:
+		short = re.sub(r"(fhd|uhd|hd|sd|4k|tv)$", "", key)
+		if short == key or len(short) < 3:
+			return key
+		key = short
+
+
+def logo_score(logo, names):
+	"""Jak logo z pakietu (np. „kinotv-clavecloha”) pasuje do nazwy: 2 – zgodne, 1 – częściowo, 0 – inny kanał."""
+	a = _logo_key(re.sub(r"-[a-z]+$", "", logo))
+	best = 0
+	for b in map(_logo_key, names):
+		if a and a == b:
+			return 2
+		if min(len(a), len(b)) >= 3 and (a in b or b in a) and re.findall(r"\d+", a) == re.findall(r"\d+", b):
+			best = 1
+	return best
+
+
+def _mostly_latin(name):
+	letters = [c for c in unicodedata.normalize("NFKD", name) if c.isalnum()]
+	return bool(letters) and sum(1 for c in letters if c.isascii() or c in "łŁ") >= 0.6 * len(letters)
+
+
+def name_logo(names, index):
+	"""Pierwsza nazwa pikony z pakietu pasująca do nazw kanału albo None."""
+	for name in names:
+		latin = _mostly_latin(name)
+		for candidate in snp_candidates(name):
+			# z „България 24” zostałoby samo „24”, czyli zupełnie inny kanał
+			if candidate in index and (latin or not candidate.isascii()):
+				return candidate
+	return None
 
 
 def picon_present(name, dest_dir):
@@ -607,10 +648,23 @@ def _norm(path):
 	return path.lstrip("/")
 
 
-def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
+def _member_logo(member):
+	"""Nazwa logo, do którego prowadzi pikona w pakiecie (picon/x.png -> logos/logo.png)."""
+	target = member.linkname if member.issym() or member.islnk() else member.name
+	return posixpath.basename(target)[:-4]
+
+
+def picon_index(data_path):
+	"""{nazwa pikony: nazwa logo} dla całego pakietu."""
+	with _TarStream(data_path) as tar:
+		return dict((posixpath.basename(m.name)[:-4], _member_logo(m)) for m in tar if m.name.endswith(".png"))
+
+
+def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop, logos=None):
 	"""Kopiuje z data.tar tylko pikony o nazwach z `wanted`. Obsługuje symlinki i hardlinki.
 
 	wanted: zbiór nazw (zapis pod tą samą nazwą) albo słownik nazwa_w_pakiecie -> nazwy docelowe.
+	logos: opcjonalny słownik uzupełniany parami nazwa docelowa -> nazwa logo.
 	"""
 	if not isinstance(wanted, dict):
 		wanted = {name: (name,) for name in wanted}
@@ -641,6 +695,8 @@ def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
 			if not targets:
 				continue
 			claimed.update(targets)
+			if logos is not None:
+				logos.update((target, _member_logo(member)) for target in targets)
 			if member.isfile():
 				write(tar.extractfile(member), targets)
 			elif member.issym() or member.islnk():
@@ -667,7 +723,8 @@ def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
 	return installed
 
 
-def _download_and_extract(kind, size, style, wanted, dest_dir, progress, label):
+def _download_and_extract(kind, size, style, wanted, dest_dir, progress, label, logos=None):
+	"""wanted: jak w extract_matching_picons albo funkcja(indeks pakietu), która zwraca taki słownik."""
 	progress("Szukanie najnowszych pikon %s (picons/picons)…" % label)
 	release = find_picon_release(size, style, kind)
 	needed = int(release["size"] * 2.2) if release["size"] else 400 * 1048576
@@ -683,7 +740,12 @@ def _download_and_extract(kind, size, style, wanted, dest_dir, progress, label):
 		progress("Rozpakowywanie pakietu pikon %s…" % label)
 		data = extract_ipk_data(ipk, work)
 		_silent_remove(ipk)
-		return release, extract_matching_picons(data, wanted, dest_dir, progress)
+		if callable(wanted):
+			progress("Porównywanie logo z nazwami kanałów…")
+			wanted = wanted(picon_index(data))
+			if not wanted:
+				return release, set()
+		return release, extract_matching_picons(data, wanted, dest_dir, progress, logos)
 	finally:
 		shutil.rmtree(work, ignore_errors=True)
 
@@ -710,8 +772,42 @@ def write_missing_report(path, missing, channels):
 	return path
 
 
-def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_DIR, by_name=True, report_path=None):
+def _choose_by_name(channels, missing, logos, index):
+	"""Mapowanie dla pakietu nazw: kanały bez pikony i te, których logo SRP należy do innego kanału.
+
+	Numery usług bywają przejmowane przez nowe kanały, a w pakiecie zostaje stare przypisanie
+	(np. KINO POLSKA HD -> TeenNick). O wyborze decyduje wtedy nazwa kanału.
+	"""
+	mapping = {}
+	for name, channel in channels.items():
+		if not channel["names"]:
+			continue
+		shown = channel["names"][:1]   # nazwa widoczna na liście kanałów
+		if name in missing:
+			candidate = name_logo(channel["names"], index)
+		else:
+			logo = next((logos[v] for v in picon_variants(name) if v in logos), None)
+			if logo is None or not _mostly_latin(shown[0]):
+				continue
+			score = logo_score(logo, shown)
+			radio = name.split("_")[2] in ("2", "A")
+			if score == 2 or (radio and score):
+				continue
+			candidate = name_logo(shown, index)
+			if candidate and (_logo_key(index[candidate]) == _logo_key(logo) or score and logo_score(index[candidate], shown) <= score):
+				continue
+		if candidate:
+			mapping.setdefault(candidate, []).append(name)
+	return mapping
+
+
+def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_DIR, by_name=True, report_path=None, live_names=None):
+	"""live_names: {nazwa SRP: nazwa znana dekoderowi} – ma pierwszeństwo przed nazwą z plików listy."""
 	channels = bouquet_channels(e2dir)
+	for name, live in (live_names or {}).items():
+		if name in channels and live:
+			names = channels[name]["names"]
+			channels[name]["names"] = [live] + [n for n in names if n != live]
 	if not channels:
 		raise UpdaterError("W bukietach nie ma kanałów. Najpierw zainstaluj listę kanałów.")
 	mount = _mount_of(dest_dir)
@@ -722,24 +818,20 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 	wanted = set()
 	for name in channels:
 		wanted.update(picon_variants(name))
-	release, installed = _download_and_extract("srp", size, style, wanted, dest_dir, progress, "SRP")
+	logos = {}
+	release, installed = _download_and_extract("srp", size, style, wanted, dest_dir, progress, "SRP", logos)
 	srp_matched = sum(1 for n in channels if any(v in installed for v in picon_variants(n)))
 
-	# 2) brakujące – po nazwie kanału (utf8snp), zapis pod nazwą SRP danego kanału
-	snp_matched = 0
+	# 2) brakujące i niezgodne z nazwą kanału – po nazwie (utf8snp), zapis pod nazwą SRP danego kanału
+	snp_matched = fixed = 0
 	missing = [n for n in channels if not picon_present(n, dest_dir)]
-	if by_name and missing:
-		mapping = {}
-		for name in missing:
-			for service_name in channels[name]["names"]:
-				for candidate in snp_candidates(service_name):
-					mapping.setdefault(candidate, [])
-					if name not in mapping[candidate]:
-						mapping[candidate].append(name)
-		if mapping:
-			_, by_snp = _download_and_extract("utf8snp", size, style, mapping, dest_dir, progress, "po nazwie")
-			installed |= by_snp
-			snp_matched = len(by_snp)
+	if by_name:
+		absent = set(missing)
+		_, by_snp = _download_and_extract("utf8snp", size, style,
+			lambda index: _choose_by_name(channels, absent, logos, index), dest_dir, progress, "po nazwie")
+		installed |= by_snp
+		snp_matched = len(by_snp & absent)
+		fixed = len(by_snp) - snp_matched
 		missing = [n for n in channels if not picon_present(n, dest_dir)]
 
 	removed = 0
@@ -758,6 +850,7 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 		"matched": len(channels) - len(missing),
 		"srp": srp_matched,
 		"snp": snp_matched,
+		"fixed": fixed,
 		"files": len(installed),
 		"removed": removed,
 		"missing": len(missing),

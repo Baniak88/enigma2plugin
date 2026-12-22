@@ -323,6 +323,31 @@ class Picons(unittest.TestCase):
 				self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
 
 
+class PiconLogoCheck(unittest.TestCase):
+	"""Przypadki z dekodera: numer usługi przejęty przez inny kanał."""
+
+	def choose(self, names, srp_logo, index, stype="1"):
+		key = "1_0_%s_3784_44C_13E_820000_0_0_0" % stype
+		res = core._choose_by_name({key: {"names": names}}, set(), {key: srp_logo}, index)
+		return next(iter(res), None)
+
+	def test_wrong_logo_is_replaced(self):
+		self.assertEqual(self.choose(["KINO POLSKA HD"], "teennick", {"kino polska hd": "kinopolska"}), "kino polska hd")
+		self.assertEqual(self.choose(["FILMBOX+ one"], "kinotv-clavecloha", {"filmbox+ one": "filmboxplusone"}), "filmbox+ one")
+		self.assertEqual(self.choose(["FilmMania", "Sundance HD"], "sundancetv", {"filmmania": "filmmania", "sundance hd": "sundancetv"}), "filmmania")
+		self.assertEqual(self.choose(["Polsat Film 2"], "polsatfilm", {"polsat film 2": "polsatfilm2"}), "polsat film 2")
+
+	def test_good_logo_is_kept(self):
+		self.assertIsNone(self.choose(["Polsat Film 2 HD"], "polsatfilm2", {"polsat film 2 hd": "polsatfilm2hd"}))
+		self.assertIsNone(self.choose(["WarnerTV HD"], "wbtv", {"warnertv hd": "wbtv"}))
+		self.assertIsNone(self.choose(["RADIO 1"], "radio1", {"radio 1": "rne"}, "2"))
+		self.assertIsNone(self.choose(["NOVA"], "radionova", {"nova": "nova"}, "2"))
+		self.assertIsNone(self.choose(["България 24"], "bulgaria24", {"24": "24"}))
+
+	def test_foreign_name_is_not_cut_to_digits(self):
+		self.assertIsNone(core.name_logo(["България 24"], {"24": "24"}))
+
+
 class Oscam(unittest.TestCase):
 	def setUp(self):
 		with open(OSCAM_INSTALL_SH) as f:
