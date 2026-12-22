@@ -17,12 +17,13 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 import unicodedata
 import zipfile
 from urllib.request import Request, urlopen
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
 
 E2_DIR = "/etc/enigma2"
@@ -138,7 +139,9 @@ def http_get(url, timeout=60):
 		with _urlopen(url, timeout) as resp:
 			return resp.read()
 	except Exception as err:
-		tmp = "/tmp/e2akt-get-%d" % os.getpid()
+		# osobny plik na wywołanie – źródła sprawdzane są równolegle z innymi operacjami
+		fd, tmp = tempfile.mkstemp(prefix="e2akt-get-")
+		os.close(fd)
 		try:
 			if _external_download(url, tmp, timeout):
 				with open(tmp, "rb") as f:
@@ -232,7 +235,8 @@ def parse_channel_lists(html):
 			found[name] = {
 				"name": name,
 				"label": list_label(name),
-				"stamp": "%s-%s" % (year, month),
+				# „-1”, „-2” w nazwie to poprawiony plik z tego samego miesiąca
+				"stamp": "%s-%s" % (year, month) + (" (popr. %d)" % suffix if suffix else ""),
 				"url": "%s/wp-content/uploads/%s/%s/%s.zip" % (BZYK_HOST, year, month, fname),
 				"key": key,
 			}
@@ -768,6 +772,17 @@ def _mount_of(path):
 	return "/".join(parts[:3]) if len(parts) > 2 else path
 
 
+def read_missing_report(path):
+	"""Wiersze raportu brakujących pikon: [(kanał, plik, bukiet)]."""
+	try:
+		with open(path, encoding="utf-8", errors="ignore") as f:
+			lines = f.read().splitlines()
+	except OSError:
+		return []
+	body = lines[lines.index("") + 1:] if "" in lines else lines
+	return [tuple(line.rsplit(" | ", 2)) for line in body if line.count(" | ") >= 2]
+
+
 # --------------------------------------------------------------------------- skórka TvSat
 
 SKIN_IPK_RE = re.compile(r"^enigma2-plugin-skins-tvsat_([0-9][0-9.]*)_all\.ipk$")
@@ -974,3 +989,76 @@ def latest_plugin():
 		raise UpdaterError("Nieprawidłowy plik packages/LATEST w repozytorium wtyczki.")
 	return {"version": m.group(1), "url": PLUGIN_RAW + "packages/" + name,
 		"newer": version_tuple(m.group(1)) > version_tuple(VERSION)}
+
+
+# --------------------------------------------------------------------------- przegląd źródeł
+
+SOURCES = (
+	("lista", "Lista kanałów Bzyk83", "enigma2.hswg.pl"),
+	("picony", "Pikony", "github.com/picons/picons"),
+	("skorka", "Skórka TvSat", "github.com/Baniak88/enigma2-skin"),
+	("oscam", "OSCam Stability", "github.com/Baniak88/oscam-stabilny"),
+	("wtyczka", "Aktualizator E2", "github.com/Baniak88/enigma2plugin"),
+)
+
+
+def source_state(installed, available, numeric=False):
+	"""ok – aktualne, update – jest nowsze, new – jeszcze nie zainstalowane."""
+	if not installed:
+		return "new"
+	if numeric:
+		return "update" if version_tuple(available) > version_tuple(installed) else "ok"
+	return "ok" if installed == available else "update"
+
+
+def check_sources(list_name, list_installed, picon_size, picon_style, picon_installed, found=_noop):
+	"""Sprawdza każde źródło niezależnie; błąd jednego nie blokuje pozostałych.
+
+	list_installed: „nazwa data”, np. „dual 2026-11”; picon_installed: data wydania pikon.
+	Zwraca {klucz: {installed, available, state, error}}, found(klucz, wynik) po każdym źródle.
+	"""
+	def lista():
+		item = next((x for x in fetch_channel_lists() if x["name"] == list_name), None)
+		if item is None:
+			raise UpdaterError("Na stronie nie ma listy „%s”." % list_label(list_name))
+		available = "%s %s" % (item["name"], item["stamp"])
+		return list_installed, available, source_state(list_installed, available)
+
+	def picony():
+		available = find_picon_release(picon_size, picon_style)["tag"][:10]
+		return picon_installed, available, source_state(picon_installed, available)
+
+	def skorka():
+		info = latest_skin()
+		return info["installed"], info["version"], source_state(info["installed"], info["version"], True)
+
+	def oscam():
+		st = oscam_status()
+		if st["error"]:
+			return st["installed"], None, "na", "Brak paczki OSCam dla procesora %s." % st["arch"]
+		return st["installed"], st["plan"]["version"], source_state(st["installed"], st["plan"]["version"], True)
+
+	def wtyczka():
+		info = latest_plugin()
+		return VERSION, info["version"], "update" if info["newer"] else "ok"
+
+	checks = {"lista": lista, "picony": picony, "skorka": skorka, "oscam": oscam, "wtyczka": wtyczka}
+	results = {}
+	for key, _, _ in SOURCES:
+		try:
+			installed, available, state, error = (checks[key]() + ("",))[:4]
+		except Exception as err:
+			installed, available, state, error = None, None, "error", str(err)
+			if key == "lista":
+				installed = list_installed
+			elif key == "picony":
+				installed = picon_installed
+			elif key == "skorka":
+				installed = opkg_installed_version(SKIN_PKG)
+			elif key == "oscam":
+				installed = opkg_installed_version(OSCAM_PKG)
+			else:
+				installed = VERSION
+		results[key] = {"installed": installed or "", "available": available or "", "state": state, "error": error}
+		found(key, results[key])
+	return results

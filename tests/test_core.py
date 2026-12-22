@@ -122,6 +122,7 @@ class ChannelListPage(unittest.TestCase):
 		self.assertEqual(by["dual"]["url"], "https://enigma2.hswg.pl/wp-content/uploads/2026/11/dual-1.zip")
 		self.assertEqual(by["8x1"]["url"], "https://enigma2.hswg.pl/wp-content/uploads/2026/10/8x1.zip")
 		self.assertEqual(by["hb"]["stamp"], "2026-11")
+		self.assertEqual(by["dual"]["stamp"], "2026-11 (popr. 1)")
 		self.assertEqual(by["novalista"]["label"], "novalista")
 		self.assertNotIn("bzyk83downloader", by)
 
@@ -405,6 +406,43 @@ class Opkg(unittest.TestCase):
 			core.http_get = orig
 		self.assertEqual(info["version"], "0.6.10")
 		self.assertTrue(info["url"].endswith("/packages/enigma2-plugin-skins-tvsat_0.6.10_all.ipk"))
+
+
+class SourcesTest(unittest.TestCase):
+	def test_state(self):
+		self.assertEqual(core.source_state("", "1.0"), "new")
+		self.assertEqual(core.source_state("0.6.9", "0.6.10", True), "update")
+		self.assertEqual(core.source_state("0.7.0", "0.6.10", True), "ok")
+		self.assertEqual(core.source_state("dual 2026-10", "dual 2026-11"), "update")
+
+	def test_one_failing_source_does_not_stop_others(self):
+		def boom():
+			raise core.UpdaterError("brak sieci")
+		stubs = {
+			"fetch_channel_lists": boom,
+			"find_picon_release": lambda size, style: {"tag": "2026-12-20--02-53-46"},
+			"latest_skin": lambda: {"installed": "0.6.7", "version": "0.6.8"},
+			"oscam_status": lambda: {"arch": "aarch64", "installed": None, "plan": None, "error": "ARM64"},
+			"latest_plugin": lambda: {"version": core.VERSION, "newer": False},
+		}
+		saved = dict((k, getattr(core, k)) for k in stubs)
+		order = []
+		try:
+			for k, v in stubs.items():
+				setattr(core, k, v)
+			res = core.check_sources("dual", "dual 2026-11", "s", "t", "2026-12-20", lambda k, r: order.append(k))
+		finally:
+			for k, v in saved.items():
+				setattr(core, k, v)
+		self.assertEqual(order, [s[0] for s in core.SOURCES])
+		self.assertEqual([res[k]["state"] for k in order], ["error", "ok", "update", "na", "ok"])
+		self.assertEqual((res["lista"]["installed"], res["lista"]["error"]), ("dual 2026-11", "brak sieci"))
+
+	def test_report_roundtrip(self):
+		with tempfile.TemporaryDirectory() as tmp:
+			path = os.path.join(tmp, "r.txt")
+			core.write_missing_report(path, ["1_0_1"], {"1_0_1": {"names": ["A | B"], "bouquet": "userbouquet.x.tv"}})
+			self.assertEqual(core.read_missing_report(path), [("A | B", "1_0_1.png", "userbouquet.x.tv")])
 
 
 if __name__ == "__main__":

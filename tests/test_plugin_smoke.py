@@ -37,6 +37,18 @@ class _Widget(object):
 	def getCurrent(self):
 		return self.list[self.index] if self.list else None
 
+	def updateList(self, rows):
+		self.list = rows
+
+	def setValue(self, value):
+		self.value = value
+
+	def show(self):
+		self.visible = True
+
+	def hide(self):
+		self.visible = False
+
 
 class _Screen(object):
 	def __init__(self, session, *a, **kw):
@@ -65,21 +77,23 @@ class _MessageBox(object):
 	TYPE_YESNO, TYPE_INFO, TYPE_ERROR = 0, 1, 3
 
 
-def _install_stubs():
+def _install_stubs(width=1920):
 	def mod(name, **attrs):
 		m = types.ModuleType(name)
 		m.__dict__.update(attrs)
 		sys.modules[name] = m
 		return m
 
-	size = types.SimpleNamespace(width=lambda: 1920)
+	size = types.SimpleNamespace(width=lambda: width)
 	mod("enigma", getDesktop=lambda i: types.SimpleNamespace(size=lambda: size),
 		eDVBDB=types.SimpleNamespace(getInstance=lambda: types.SimpleNamespace(reloadServicelist=lambda: None, reloadBouquets=lambda: None)))
 	mod("Components")
 	mod("Components.ActionMap", ActionMap=lambda *a, **k: None)
 	mod("Components.ConfigList", ConfigListScreen=type("ConfigListScreen", (), {"__init__": lambda self, lst, session=None: self.__setitem__("config", _Widget(lst))}))
 	mod("Components.Label", Label=_Widget)
-	mod("Components.MenuList", MenuList=_Widget)
+	mod("Components.ProgressBar", ProgressBar=_Widget)
+	mod("Components.Sources")
+	mod("Components.Sources.List", List=_Widget)
 	config = _Sub()
 	config.plugins = _Sub()
 	config.skin = _Sub()
@@ -148,12 +162,69 @@ class PluginSmoke(unittest.TestCase):
 	def test_descriptors(self):
 		self.assertEqual(len(self.plugin.Plugins()), 2)
 
-	def test_skins_are_valid_xml(self):
+	def test_skins_match_screens(self):
+		"""Każdy widget ze skórki istnieje w ekranie, mieści się na nim i ma poprawny szablon – w HD i Full HD."""
 		import xml.etree.ElementTree as ET
-		for cls in (self.plugin.E2Aktualizator, self.plugin.E2AktSettings):
-			root = ET.fromstring(cls.skin)
-			self.assertEqual(root.tag, "screen")
-		self.assertEqual(self.plugin._skin(900, 600, 38, 23, 19, 304).count("<widget"), 7)
+		ui, p = self.plugin.ui, self.plugin
+		screens = ((ui.main_skin, p.E2Aktualizator(Session([]))), (ui.settings_skin, p.E2AktSettings(Session([]))),
+			(ui.sources_skin, p.E2AktSources(Session([]), {})), (ui.report_skin, p.E2AktReport(Session([]), "/brak")))
+		for width in (1280, 1920):
+			height = width * 9 // 16
+			for skin, screen in screens:
+				root = ET.fromstring(skin(width))
+				used = set()
+				for el in root:
+					name = el.get("name") or el.get("source")
+					if name and name not in ("Title", "global.CurrentTime"):
+						self.assertIn(name, screen)
+						used.add(name)
+					x, y = map(int, el.get("position").split(","))
+					w, h = map(int, el.get("size").split(","))
+					self.assertTrue(w > 0 and h > 0 and x + w <= width and y + h <= height, (name, x, y, w, h))
+					if el.get("render") == "Listbox":
+						compile(el.find("convert").text, name, "eval")
+				self.assertEqual(set(k for k in screen.widgets if k not in ("actions", "e2akt_actions")), used)
+
+	def test_autocheck_fills_states(self):
+		results = {"lista": {"installed": "dual 2026-10", "available": "dual 2026-11", "state": "update", "error": ""},
+			"skorka": {"installed": "", "available": "", "state": "error", "error": "brak sieci"}}
+
+		def check(*args):
+			for key, res in results.items():
+				args[-1](key, res)
+			return results
+		original, self.core.check_sources = self.core.check_sources, check
+		try:
+			screen = self.plugin.E2Aktualizator(Session([]))
+			screen.layoutReady()
+			rows = dict((r[0], r) for r in screen["menu"].list)
+			self.assertEqual(rows["lista"][3:], ("", "Nowa wersja", ""))
+			self.assertEqual(rows["skorka"][3:], ("", "", "Błąd źródła"))
+			self.assertEqual(rows["ustawienia"][3:], ("", "", ""))
+			self.assertEqual(screen["status"].text, "Dostępne aktualizacje: 1 • źródła z błędem: 1")
+			screen.markInstalled("lista", "dual 2026-11")
+			self.assertEqual(screen.sources["lista"]["state"], "ok")
+			# wynik po zamknięciu ekranu (Enigma2 czyści wtedy __dict__) jest pomijany
+			screen.__dict__.clear()
+			screen._showSource("lista", results["lista"])
+			screen._checkDone(results)
+		finally:
+			self.core.check_sources = original
+
+	def test_sources_screen_starts_update(self):
+		sources = dict((key, {"installed": "1", "available": "2", "state": "update", "error": ""}) for key, _, _ in self.core.SOURCES)
+		screen = self.plugin.E2AktSources(Session([]), sources)
+		screen.layoutReady()
+		screen["list"].index = 2
+		screen.choose()
+		self.assertEqual(screen.closed, ("skorka",))
+
+	def test_progress_bar_follows_percent(self):
+		screen = self.plugin.E2Aktualizator(Session([]))
+		screen.progress("Pobieranie pikon SRP: 42% z 27 MB")
+		self.assertEqual((screen["progress"].value, screen["progress"].visible), (42, True))
+		screen.setStatus("Gotowe")
+		self.assertFalse(screen["progress"].visible)
 
 	def test_all_steps(self):
 		core = self.core

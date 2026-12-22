@@ -1,12 +1,16 @@
 # -*- coding: utf-8 -*-
 # Aktualizator E2 dla OpenATV (Python 3)
 # Lista kanałów Bzyk83 • pikony do listy • skórka TvSat • OSCam Stability
+import os
+import re
+
 from enigma import getDesktop
 
 from Components.ActionMap import ActionMap
 from Components.ConfigList import ConfigListScreen
 from Components.Label import Label
-from Components.MenuList import MenuList
+from Components.ProgressBar import ProgressBar
+from Components.Sources.List import List
 from Components.config import config, configfile, ConfigSubsection, ConfigSelection, ConfigText, ConfigYesNo, getConfigListEntry
 from Plugins.Plugin import PluginDescriptor
 from Screens.ChoiceBox import ChoiceBox
@@ -16,7 +20,7 @@ from Screens.Screen import Screen
 from Screens.Standby import TryQuitMainloop
 from twisted.internet import reactor, threads
 
-from . import core
+from . import core, ui
 
 PICON_DIRS = [
 	("/usr/share/enigma2/picon", "pamięć dekodera (/usr/share/enigma2/picon)"),
@@ -37,71 +41,118 @@ cfg.picon_snp = ConfigYesNo(default=True)
 cfg.picony_po_liscie = ConfigYesNo(default=True)
 cfg.oscam_port = ConfigSelection(default="83", choices=[("83", "83"), ("8888", "8888"), ("8080", "8080"), ("16002", "16002")])
 cfg.extmenu = ConfigYesNo(default=True)
+cfg.autocheck = ConfigYesNo(default=True)
+cfg.picon_tag = ConfigText(default="", fixed_size=False)   # „wydanie|rozmiar|styl|katalog” ostatniego pobrania
 
-FHD = getDesktop(0).size().width() >= 1920
+WIDTH = getDesktop(0).size().width()
 
+# klucz, nazwa w menu, podpis, opis w panelu po prawej
 MENU = [
-	("lista", "Lista kanałów Bzyk83 – aktualizuj"),
-	("picony", "Pikony do listy kanałów – pobierz / aktualizuj"),
-	("raport", "Kanały bez pikon – raport"),
-	("skorka", "Skórka TvSat – instaluj / aktualizuj"),
-	("oscam", "OSCam Stability – instaluj / aktualizuj"),
-	("wszystko", "Wszystko po kolei"),
-	("ustawienia", "Ustawienia"),
-	("wtyczka", "Sprawdź aktualizację tej wtyczki"),
+	("wszystko", "Aktualizuj wszystko", "Lista, pikony, skórka i OSCam po kolei",
+		"Lista kanałów (zapisana konfiguracja), potem pikony, skórka TvSat i OSCam. Na końcu restart GUI."),
+	("lista", "Lista kanałów Bzyk83", "Bukiety i satelity z najnowszego pliku",
+		"Wybierasz konfigurację satelitów, a wtyczka pobiera najnowszy plik. Obecne bukiety trafiają do kopii zapasowej."),
+	("picony", "Pikony do listy kanałów", "Tylko kanały z Twoich bukietów",
+		"Najpierw dopasowanie po numerze usługi (SRP), brakujące po nazwie kanału. Na końcu powstaje raport kanałów bez logo."),
+	("raport", "Kanały bez pikon", "Raport z ostatniego pobierania",
+		"Kanały, dla których nadal nie ma pikony, z nazwą pliku do wgrania i bukietem."),
+	("skorka", "Skórka TvSat", "Instalacja i włączenie skórki",
+		"Instaluje najnowszy pakiet skórki TvSat i może ją od razu włączyć."),
+	("oscam", "OSCam Stability", "Instalacja, diagnoza i naprawa",
+		"Instalacja z kontrolą SHA256, konfiguracja w /etc/tuxbox/config, WebIF i uruchomienie. Przy działającej instalacji diagnoza i naprawa."),
+	("zrodla", "Źródła aktualizacji", "Wersje zainstalowane i dostępne",
+		"Sprawdza wszystkie źródła i pokazuje, co można zaktualizować oraz które źródło nie odpowiada."),
+	("wtyczka", "Aktualizacja wtyczki", "Nowa wersja Aktualizatora E2",
+		"Porównuje wersję wtyczki z repozytorium i instaluje nowszą."),
+	("ustawienia", "Ustawienia", "Pikony, OSCam, menu rozszerzeń",
+		"Katalog, rozmiar i styl pikon, czyszczenie starych pikon, port WebIF, sprawdzanie źródeł."),
 ]
+SOURCE_URL = dict((key, url) for key, _, url in core.SOURCES)
 
-INFO = {
-	"lista": "Pobiera najnowsze pliki list ze strony enigma2.hswg.pl (Bzyk83). Wybierasz konfigurację satelitów; obecne bukiety trafiają do kopii zapasowej.",
-	"picony": "Pikony z picons/picons tylko dla kanałów z Twoich bukietów: najpierw po numerze usługi (SRP), brakujące po nazwie kanału. Na końcu raport kanałów bez logo.",
-	"raport": "Lista kanałów, dla których nadal nie ma pikony – z nazwą pliku do wgrania i bukietem.",
-	"skorka": "Instaluje najnowszy pakiet .ipk skórki TvSat z GitHub Baniak88/enigma2-skin i może ją od razu włączyć.",
-	"oscam": "Pełna instalacja OSCam Stability (Baniak88/oscam-stabilny, SHA256): konfiguracja /etc/tuxbox/config, WebIF, wybór softcamu i uruchomienie. Przy działającej instalacji – diagnoza i naprawa.",
-	"wszystko": "Lista kanałów (zapisana konfiguracja) → pikony → skórka TvSat → OSCam, na końcu restart GUI.",
-	"ustawienia": "Katalog, rozmiar i styl pikon, czyszczenie starych pikon, pozycja w menu rozszerzeń.",
-	"wtyczka": "Porównuje wersję z repozytorium GitHub Baniak88/enigma2plugin.",
+STATE_TEXT = {
+	"ok": "Aktualna",
+	"update": "Nowa wersja",
+	"new": "Do instalacji",
+	"error": "Błąd źródła",
+	"na": "Niedostępna",
 }
 
 
-def _skin(width, height, item_h, font, small, menu_h):
-	button_w = (width - 60 - 30) // 4
-	keys = ""
-	for i, (name, color) in enumerate((("key_red", "#00c41e1e"), ("key_green", "#0000a651"), ("key_yellow", "#00c8a000"), ("key_blue", "#001e5fc4"))):
-		x = 30 + i * (button_w + 10)
-		keys += '<eLabel position="%d,%d" size="%d,5" backgroundColor="%s" />' % (x, height - 62, button_w, color)
-		keys += '<widget name="%s" position="%d,%d" size="%d,50" font="Regular;%d" halign="center" valign="center" transparent="1" />' % (name, x, height - 57, button_w, small)
-	return """
-	<screen name="E2Aktualizator" position="center,center" size="%d,%d" title="Aktualizator E2">
-		<widget name="menu" position="30,20" size="%d,%d" font="Regular;%d" itemHeight="%d" scrollbarMode="showOnDemand" />
-		<eLabel position="30,%d" size="%d,2" backgroundColor="#00505050" />
-		<widget name="info" position="30,%d" size="%d,%d" font="Regular;%d" foregroundColor="#00b0b0b0" />
-		<widget name="status" position="30,%d" size="%d,%d" font="Regular;%d" foregroundColor="#0033cc77" />
-		%s
-	</screen>""" % (
-		width, height,
-		width - 60, menu_h, font, item_h,
-		menu_h + 30, width - 60,
-		menu_h + 45, width - 60, small * 3 + 20, small,
-		height - 62 - small - 30, width - 60, small + 14, small,
-		keys)
+def state_columns(result):
+	"""Tekst stanu w kolumnie zielonej, żółtej albo czerwonej."""
+	state = result["state"] if result else ""
+	text = STATE_TEXT.get(state, "")
+	return (text if state == "ok" else "", text if state in ("update", "new") else "", text if state in ("error", "na") else "")
 
 
-class E2Aktualizator(Screen):
-	if FHD:
-		skin = _skin(1300, 900, 56, 32, 28, 8 * 56)
-	else:
-		skin = _skin(900, 600, 38, 23, 19, 8 * 38)
+def picon_signature(tag):
+	return "|".join((tag, cfg.picon_size.value, cfg.picon_style.value, cfg.picon_dir.value))
+
+
+def picon_installed():
+	"""Data ostatnio pobranego wydania, o ile rozmiar, styl i katalog są te same co teraz."""
+	tag = cfg.picon_tag.value.split("|")[0]
+	return tag[:10] if tag and cfg.picon_tag.value == picon_signature(tag) else ""
+
+
+class SourceCheck(object):
+	"""Sprawdzanie źródeł w tle; ekran można w tym czasie zamknąć."""
+
+	def startCheck(self):
+		if self.checking:
+			return
+		self.checking = True
+		self.setStatus("Sprawdzanie źródeł aktualizacji…")
+		d = threads.deferToThread(core.check_sources, cfg.lista.value, cfg.zainstalowana.value,
+			cfg.picon_size.value, cfg.picon_style.value, picon_installed(), self._sourceFound)
+		d.addCallback(self._checkDone)
+		d.addErrback(self._checkFailed)
+
+	def _sourceFound(self, key, result):
+		reactor.callFromThread(self._showSource, key, result)
+
+	# Enigma2 czyści __dict__ zamkniętego ekranu, stąd getattr zamiast self.alive
+	def _showSource(self, key, result):
+		if getattr(self, "alive", False):
+			self.sources[key] = result
+			self.updateRows()
+
+	def _checkDone(self, results):
+		if not getattr(self, "alive", False):
+			return
+		self.checking = False
+		if not getattr(self, "busy", False):
+			updates = sum(1 for r in results.values() if r["state"] == "update")
+			errors = sum(1 for r in results.values() if r["state"] == "error")
+			text = "Dostępne aktualizacje: %d" % updates if updates else "Brak nowych aktualizacji"
+			self.setStatus(text + (" • źródła z błędem: %d" % errors if errors else ""))
+
+	def _checkFailed(self, failure):
+		print("[E2Aktualizator] check: %s" % failure.getErrorMessage())
+		if getattr(self, "alive", False):
+			self.checking = False
+			self.setStatus("Nie udało się sprawdzić źródeł")
+
+
+class E2Aktualizator(SourceCheck, Screen):
+	skin = ui.main_skin(WIDTH)
 
 	def __init__(self, session):
 		Screen.__init__(self, session)
 		self.setTitle("Aktualizator E2 %s" % core.VERSION)
-		self["menu"] = MenuList([(label, key) for key, label in MENU])
-		self["info"] = Label("")
+		self.alive = True
+		self.checking = False
+		self.sources = {}
+		self["menu"] = List(self.menuRows())
+		for name in ("detail_title", "info", "installed", "available", "source"):
+			self[name] = Label("")
+		self["progress"] = ProgressBar()
+		self["progress"].hide()
 		self["status"] = Label("")
 		self["key_red"] = Label("Zamknij")
 		self["key_green"] = Label("Wykonaj")
 		self["key_yellow"] = Label("Ustawienia")
-		self["key_blue"] = Label("Wszystko")
+		self["key_blue"] = Label("Aktualizuj wszystko")
 		self["actions"] = ActionMap(["OkCancelActions", "ColorActions"], {
 			"ok": self.run,
 			"green": self.run,
@@ -114,18 +165,53 @@ class E2Aktualizator(Screen):
 		self.queue = None          # kroki trybu „Wszystko”
 		self.needRestart = False
 		self["menu"].onSelectionChanged.append(self.updateInfo)
-		self.onLayoutFinish.append(self.updateInfo)
+		self.onLayoutFinish.append(self.layoutReady)
 
 	# ------------------------------------------------------------------ pomocnicze
+	def layoutReady(self):
+		self.updateInfo()
+		if cfg.autocheck.value:
+			self.startCheck()
+
+	def menuRows(self):
+		return [(key, title, subtitle) + state_columns(self.sources.get(key)) for key, title, subtitle, _ in MENU]
+
+	def updateRows(self):
+		self["menu"].updateList(self.menuRows())
+		self.updateInfo()
+
 	def updateInfo(self):
 		cur = self["menu"].getCurrent()
-		text = INFO.get(cur[1], "") if cur else ""
-		if cur and cur[1] == "lista" and cfg.zainstalowana.value:
-			text += "\nZainstalowana: %s" % cfg.zainstalowana.value
-		self["info"].setText(text)
+		if not cur:
+			return
+		key = cur[0]
+		result = self.sources.get(key) or {}
+		installed = result.get("installed", "")
+		if not installed:
+			installed = {"lista": cfg.zainstalowana.value, "picony": picon_installed(), "wtyczka": core.VERSION}.get(key, "")
+		self["detail_title"].setText(cur[1])
+		self["info"].setText(next(m[3] for m in MENU if m[0] == key))
+		self["installed"].setText(installed or "–")
+		self["available"].setText(result.get("available") or "–")
+		self["source"].setText(SOURCE_URL.get(key, "–"))
+
+	def markInstalled(self, key, installed, available=None):
+		"""Odświeża stan pozycji po instalacji bez ponownego pytania źródła."""
+		result = self.sources.get(key)
+		available = available or (result or {}).get("available")
+		if available:
+			self.sources[key] = {"installed": installed or "", "available": available, "error": "",
+				"state": core.source_state(installed, available, key in ("skorka", "oscam"))}
+			self.updateRows()
 
 	def setStatus(self, text):
 		self["status"].setText(text)
+		percent = re.search(r"(\d+)%", text)
+		if percent:
+			self["progress"].setValue(int(percent.group(1)))
+			self["progress"].show()
+		else:
+			self["progress"].hide()
 
 	def progress(self, text):
 		reactor.callFromThread(self.setStatus, text)
@@ -167,6 +253,7 @@ class E2Aktualizator(Screen):
 		if self.busy:
 			self.setStatus("Poczekaj – trwa operacja…")
 			return
+		self.alive = False
 		self.close()
 
 	def run(self):
@@ -175,17 +262,34 @@ class E2Aktualizator(Screen):
 		cur = self["menu"].getCurrent()
 		if not cur:
 			return
-		action = cur[1]
+		action = cur[0]
 		if action == "wszystko":
 			return self.runAll()
 		if action == "ustawienia":
 			return self.openSettings()
+		if action == "zrodla":
+			return self.openSources()
 		self.queue = None
 		getattr(self, "do_" + action)()
 
 	def openSettings(self):
 		if not self.busy:
-			self.session.openWithCallback(lambda *a: self.updateInfo(), E2AktSettings)
+			self.session.openWithCallback(self._settingsClosed, E2AktSettings)
+
+	def _settingsClosed(self, saved=False):
+		if saved:
+			# inny rozmiar, styl lub katalog = pikony do ponownego pobrania
+			self.markInstalled("picony", picon_installed())
+		self.updateInfo()
+
+	def openSources(self):
+		self.session.openWithCallback(self._sourceChosen, E2AktSources, self.sources)
+
+	def _sourceChosen(self, key=None):
+		self.updateRows()
+		if key and not self.busy:
+			self.queue = None
+			getattr(self, "do_" + key)()
 
 	# ------------------------------------------------------------------ tryb „Wszystko”
 	def runAll(self):
@@ -269,6 +373,8 @@ class E2Aktualizator(Screen):
 		cfg.lista.save()
 		cfg.zainstalowana.save()
 		configfile.save()
+		self.markInstalled("lista", cfg.zainstalowana.value, cfg.zainstalowana.value)
+		self.setStatus("Lista kanałów zainstalowana")
 		self.updateInfo()
 		text = "Lista %s (%s) zainstalowana.\nBukiety: %d, kanały: %d.\nKopia poprzedniej listy:\n%s" % (
 			core.list_label(res["name"]), res["stamp"], res["bouquets"], res["channels"], res["backup"])
@@ -313,11 +419,10 @@ class E2Aktualizator(Screen):
 			cfg.picon_style.value, cfg.picon_clean.value, self.progress, core.E2_DIR, cfg.picon_snp.value)
 
 	def do_raport(self):
-		import os
 		path = core.default_report_path()
 		if not os.path.isfile(path):
 			return self.notify("Brak raportu – wszystkie kanały mają pikony albo pikony nie były jeszcze pobierane.")
-		self.session.open(Console, title="Kanały bez pikon", cmdlist=["cat '%s'" % path])
+		self.session.open(E2AktReport, path)
 
 	def _piconsDone(self, res):
 		try:
@@ -327,13 +432,18 @@ class E2Aktualizator(Screen):
 				Picon.resetPiconPath()
 		except Exception as err:
 			print("[E2Aktualizator] picon paths: %s" % err)
+		cfg.picon_tag.value = picon_signature(res["tag"])
+		cfg.picon_tag.save()
+		configfile.save()
+		self.markInstalled("picony", res["tag"][:10], res["tag"][:10])
+		self.setStatus("Pikony: %d z %d kanałów" % (res["matched"], res["channels"]))
 		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopełnione po nazwie: %d" % (
 			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["srp"], res["snp"])
 		if res["removed"]:
 			text += "\nUsunięto nieużywanych: %d" % res["removed"]
 		if res["missing"]:
 			text += "\n\nBez pikony: %d, np.: %s" % (res["missing"], ", ".join(res["missing_names"]))
-			text += "\nPełna lista: Kanały bez pikon – raport\n(%s)" % res["report"]
+			text += "\nPełna lista: Kanały bez pikon\n(%s)" % res["report"]
 		self.notify(text, then=self._maybeRestart)
 
 	# ------------------------------------------------------------------ skórka
@@ -363,6 +473,7 @@ class E2Aktualizator(Screen):
 		self.session.openWithCallback(lambda *a: self._skinActivate(), Console, title="Instalacja TvSat %s" % info["version"], cmdlist=[cmd])
 
 	def _skinActivate(self):
+		self.markInstalled("skorka", core.opkg_installed_version(core.SKIN_PKG), self.skinInfo["version"])
 		if not core.opkg_installed_version(core.SKIN_PKG):
 			return self.notify("Skórka TvSat nie została zainstalowana – sprawdź komunikaty w konsoli.", error=True)
 		if config.skin.primary_skin.value == core.SKIN_FILE:
@@ -408,6 +519,7 @@ class E2Aktualizator(Screen):
 
 	def _oscamHealth(self, offerFix):
 		version = core.opkg_installed_version(core.OSCAM_PKG)
+		self.markInstalled("oscam", version)
 		if not version:
 			return self.notify("OSCam Stability nie został zainstalowany – sprawdź komunikaty w konsoli.", error=True)
 		h = core.oscam_health()
@@ -441,47 +553,47 @@ class E2Aktualizator(Screen):
 
 
 class E2AktSettings(ConfigListScreen, Screen):
-	if FHD:
-		skin = """
-		<screen name="E2AktSettings" position="center,center" size="1200,560" title="Ustawienia">
-			<widget name="config" position="30,20" size="1140,440" font="Regular;32" itemHeight="55" scrollbarMode="showOnDemand" />
-			<eLabel position="30,488" size="280,5" backgroundColor="#00c41e1e" />
-			<eLabel position="330,488" size="280,5" backgroundColor="#0000a651" />
-			<widget name="k_red" position="30,493" size="280,50" font="Regular;28" halign="center" valign="center" transparent="1" />
-			<widget name="k_green" position="330,493" size="280,50" font="Regular;28" halign="center" valign="center" transparent="1" />
-		</screen>"""
-	else:
-		skin = """
-		<screen name="E2AktSettings" position="center,center" size="820,380" title="Ustawienia">
-			<widget name="config" position="20,15" size="780,300" font="Regular;22" itemHeight="37" scrollbarMode="showOnDemand" />
-			<eLabel position="20,330" size="190,4" backgroundColor="#00c41e1e" />
-			<eLabel position="220,330" size="190,4" backgroundColor="#0000a651" />
-			<widget name="k_red" position="20,334" size="190,36" font="Regular;19" halign="center" valign="center" transparent="1" />
-			<widget name="k_green" position="220,334" size="190,36" font="Regular;19" halign="center" valign="center" transparent="1" />
-		</screen>"""
+	skin = ui.settings_skin(WIDTH)
 
 	def __init__(self, session):
 		Screen.__init__(self, session)
 		self.setTitle("Aktualizator E2 – ustawienia")
 		entries = [
-			getConfigListEntry("Katalog pikon", cfg.picon_dir),
-			getConfigListEntry("Rozmiar pikon", cfg.picon_size),
-			getConfigListEntry("Styl pikon", cfg.picon_style),
-			getConfigListEntry("Dopełniaj brakujące pikony po nazwie kanału", cfg.picon_snp),
-			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean),
-			getConfigListEntry("Proponuj pikony po zmianie listy", cfg.picony_po_liscie),
-			getConfigListEntry("Port WebIF OSCam (nowa konfiguracja)", cfg.oscam_port),
-			getConfigListEntry("Pokaż w menu rozszerzeń (BLUE)", cfg.extmenu),
+			getConfigListEntry("Katalog pikon", cfg.picon_dir,
+				"Gdzie zapisywać pikony. Przy małej pamięci dekodera wybierz dysk, pendrive albo kartę."),
+			getConfigListEntry("Rozmiar pikon", cfg.picon_size,
+				"220×132 dla skórek Full HD. 100×60 zajmuje najmniej miejsca."),
+			getConfigListEntry("Styl pikon", cfg.picon_style,
+				"Jasne logo pasuje do ciemnych skórek, np. TvSat. Ciemne logo do jasnych."),
+			getConfigListEntry("Dopełniaj pikony po nazwie kanału", cfg.picon_snp,
+				"Gdy nie ma pikony dla numeru usługi, wtyczka szuka logo po nazwie kanału. Wymaga drugiego pobrania."),
+			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean,
+				"Kasuje pikony kanałów, których nie ma w bukietach. Pikony zapisane pod nazwą kanału zostają."),
+			getConfigListEntry("Proponuj pikony po zmianie listy", cfg.picony_po_liscie,
+				"Po instalacji listy kanałów wtyczka zapyta o pobranie pasujących pikon."),
+			getConfigListEntry("Port WebIF OSCam", cfg.oscam_port,
+				"Używany tylko przy tworzeniu nowej konfiguracji. Istniejący oscam.conf zostaje bez zmian."),
+			getConfigListEntry("Sprawdzaj źródła po otwarciu", cfg.autocheck,
+				"Po uruchomieniu wtyczka sprawdza w tle, czy są nowe wersje. Niczego nie instaluje bez pytania."),
+			getConfigListEntry("Pokaż w menu rozszerzeń", cfg.extmenu,
+				"Skrót do wtyczki pod niebieskim przyciskiem. Zmiana działa po restarcie GUI."),
 		]
 		ConfigListScreen.__init__(self, entries, session=session)
-		self["k_red"] = Label("Anuluj")
-		self["k_green"] = Label("Zapisz")
+		self["help"] = Label("")
+		self["key_red"] = Label("Anuluj")
+		self["key_green"] = Label("Zapisz")
+		# OK obsługuje ConfigListScreen (wybór wartości z listy), zapis jest pod zielonym
 		self["e2akt_actions"] = ActionMap(["OkCancelActions", "ColorActions"], {
-			"ok": self.save,
 			"green": self.save,
 			"red": self.cancel,
 			"cancel": self.cancel,
 		}, -2)
+		self["config"].onSelectionChanged.append(self.updateHelp)
+		self.onLayoutFinish.append(self.updateHelp)
+
+	def updateHelp(self):
+		cur = self["config"].getCurrent()
+		self["help"].setText(cur[2] if cur and len(cur) > 2 else "")
 
 	def save(self):
 		for entry in self["config"].list:
@@ -493,6 +605,94 @@ class E2AktSettings(ConfigListScreen, Screen):
 		for entry in self["config"].list:
 			entry[1].cancel()
 		self.close(False)
+
+
+class E2AktSources(SourceCheck, Screen):
+	"""Wszystkie źródła z wersją zainstalowaną i dostępną. Zamyka się z kluczem wybranej pozycji."""
+	skin = ui.sources_skin(WIDTH)
+
+	def __init__(self, session, sources):
+		Screen.__init__(self, session)
+		self.setTitle("Źródła aktualizacji")
+		self.alive = True
+		self.checking = False
+		self.sources = sources
+		self["list"] = List(self.rows())
+		self["info"] = Label("")
+		self["status"] = Label("")
+		self["key_red"] = Label("Zamknij")
+		self["key_green"] = Label("Aktualizuj")
+		self["key_yellow"] = Label("Sprawdź ponownie")
+		self["actions"] = ActionMap(["OkCancelActions", "ColorActions"], {
+			"ok": self.choose,
+			"green": self.choose,
+			"cancel": self.exit,
+			"red": self.exit,
+			"yellow": self.startCheck,
+		}, -1)
+		self["list"].onSelectionChanged.append(self.updateInfo)
+		self.onLayoutFinish.append(self.layoutReady)
+
+	def layoutReady(self):
+		self.updateInfo()
+		if len(self.sources) < len(core.SOURCES):
+			self.startCheck()
+
+	def rows(self):
+		rows = []
+		for key, name, url in core.SOURCES:
+			result = self.sources.get(key)
+			rows.append((key, name, url, (result or {}).get("installed") or "–", (result or {}).get("available") or "–") + state_columns(result))
+		return rows
+
+	def setStatus(self, text):
+		self["status"].setText(text)
+
+	def updateRows(self):
+		self["list"].updateList(self.rows())
+		self.updateInfo()
+
+	def updateInfo(self):
+		cur = self["list"].getCurrent()
+		result = self.sources.get(cur[0]) if cur else None
+		if not result:
+			text = ""
+		elif result["error"]:
+			text = result["error"]
+		else:
+			text = {
+				"ok": "Masz najnowszą wersję.",
+				"update": "Jest nowsza wersja. OK lub zielony przycisk rozpoczyna aktualizację.",
+				"new": "Jeszcze nie zainstalowano przez tę wtyczkę. OK lub zielony przycisk rozpoczyna instalację.",
+			}.get(result["state"], "")
+		self["info"].setText(text)
+
+	def choose(self):
+		cur = self["list"].getCurrent()
+		if cur:
+			self.alive = False
+			self.close(cur[0])
+
+	def exit(self):
+		self.alive = False
+		self.close(None)
+
+
+class E2AktReport(Screen):
+	skin = ui.report_skin(WIDTH)
+
+	def __init__(self, session, path):
+		Screen.__init__(self, session)
+		rows = core.read_missing_report(path)
+		self.setTitle("Kanały bez pikon: %d" % len(rows))
+		self["list"] = List(rows)
+		self["status"] = Label("Plik raportu: %s" % path)
+		self["key_red"] = Label("Zamknij")
+		self["actions"] = ActionMap(["OkCancelActions", "ColorActions"], {
+			"ok": self.close,
+			"cancel": self.close,
+			"red": self.close,
+		}, -1)
 
 
 def main(session, **kwargs):
