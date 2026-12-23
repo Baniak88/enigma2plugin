@@ -476,6 +476,7 @@ def bouquet_channels(e2dir=E2_DIR):
 				name = candidates[0]
 			entry = channels.setdefault(name, {"names": [], "ref": ":".join(fields[:10]), "bouquet": os.path.basename(path), "iptv": iptv})
 			entry["iptv"] = entry["iptv"] or iptv
+			entry.setdefault("refs", set()).add("_".join(ref.upper().split(":")[:10]))
 			if len(fields) > 11 and fields[11].strip():
 				entry["names"].append(fields[11].strip())
 			if i + 1 < len(lines) and lines[i + 1].startswith("#DESCRIPTION"):
@@ -498,8 +499,8 @@ _SNP_BLACKLIST = set('\\/:*?"<>|\0')
 def snp_candidates(service_name):
 	"""Nazwy pikon po nazwie kanału – ta sama kolejność co getPiconName() w OpenATV."""
 	name = "".join(c for c in service_name if not (0x80 <= ord(c) <= 0x9F))
-	name = unicodedata.normalize("NFKD", "".join(c for c in name if c not in _SNP_BLACKLIST and ord(c) > 31)).strip().lower()
-	if not name or "sid 0x" in name or name == "__":
+	name = "".join(c for c in unicodedata.normalize("NFKD", name) if c not in _SNP_BLACKLIST and ord(c) > 31).strip().lower()
+	if not name or "sid 0x" in name or name in ("__", ".", ".."):
 		return []
 	legacy = re.sub("[^a-z0-9]", "", name.replace("&", "and").replace("+", "plus").replace("*", "star"))
 	strip = lambda x: re.sub(r"(fhd|uhd|hd|sd|4k)$", "", x).strip()
@@ -508,14 +509,28 @@ def snp_candidates(service_name):
 
 
 def iptv_source_names(label):
-	"""Usuń wyłącznie znane prefiksy i znaczniki jakości, nie numery kanałów."""
+	"""Znane prefiksy dostawców i jakości; bez dopasowania przybliżonego."""
 	label = unicodedata.normalize("NFKC", label)
 	label = re.sub(r"^\s*(?:[A-Z]{2}(?:[- ]VIP)?|PLAY\+|4K)\s*\|\s*", "", label, flags=re.I)
 	label = re.sub(r"(?:\s+(?:FHD|UHD|HD|SD|4K(?:/UHD|\+)?|UHD/4K|RAW|HEVC|H265)|\s+\(NA\))+$", "", label, flags=re.I).strip()
 	key = re.sub(r"[^a-z0-9]", "", label.lower().replace("ł", "l"))
 	if key in ("kanalzero", "kanalzerotv"):
 		return ["kanal zero tv"]
+	if key in ("canalfilm", "canalplusfilm"):
+		return ["canal+ film hd", "canalplusfilmhd", "canalplusfilm"]
 	return snp_candidates(label)
+
+
+def known_logo(label):
+	return tuple(iptv_source_names(label)) in (
+		("kanal zero tv",),
+		("canal+ film hd", "canalplusfilmhd", "canalplusfilm"),
+	)
+
+
+def source_identity(label):
+	candidates = iptv_source_names(label)
+	return candidates[-1] if candidates else ""
 
 
 def picon_present(name, dest_dir):
@@ -658,7 +673,7 @@ def extract_matching_picons(data_path, wanted, dest_dir, progress=_noop):
 			if count % 2000 == 0:
 				progress("Przeszukiwanie pakietu pikon: %d plików, dopasowano %d" % (count, len(installed)))
 			base = posixpath.basename(member.name)
-			if not base.endswith(".png"):
+			if not base.endswith(".png") or posixpath.basename(posixpath.dirname(member.name)) != "picon":
 				continue
 			targets = [t for t in wanted.get(base[:-4], ()) if t not in installed and t not in claimed]
 			if not targets:
@@ -720,8 +735,8 @@ def default_report_path():
 def write_missing_report(path, missing, channels):
 	os.makedirs(os.path.dirname(path), exist_ok=True)
 	lines = [
-		"Kanały bez pikony – Aktualizator E2 %s, %s" % (VERSION, time.strftime("%Y-%m-%d %H:%M")),
-		"Brakujące: %d. Format: nazwa kanału | plik pikony do dodania | bukiet" % len(missing),
+		"Kanały bez pikony lub bez potwierdzonego dopasowania – Aktualizator E2 %s, %s" % (VERSION, time.strftime("%Y-%m-%d %H:%M")),
+		"Brakujące / niepotwierdzone: %d. Format: nazwa kanału | plik pikony do dodania | bukiet" % len(missing),
 		"Pikonę możesz wgrać ręcznie pod podaną nazwą albo zgłosić kanał na github.com/picons/picons",
 		"",
 	]
@@ -740,73 +755,125 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 	mount = _mount_of(dest_dir)
 	if mount.startswith("/media/") and not os.path.ismount(mount):
 		raise UpdaterError("Nośnik %s nie jest podłączony. Zmień katalog pikon w ustawieniach." % mount)
+	os.makedirs(dest_dir, exist_ok=True)
 
-	# 1) pikony SRP – po numerze usługi
-	wanted = set()
-	for name in channels:
-		if not channels[name]["iptv"]:
-			wanted.update(picon_variants(name))
-	release, installed = _download_and_extract("srp", size, style, wanted, dest_dir, progress, "SRP")
-	srp_matched = sum(1 for n in channels if not channels[n]["iptv"] and any(v in installed for v in picon_variants(n)))
+	backup = None
+	installed = set()
+	conflicts = set()
+	verified = set()
+	owners = {}
+	for name, ch in channels.items():
+		for ref in ch.get("refs", ()):
+			for variant in picon_variants(ref):
+				owners.setdefault(variant, set()).add(name)
 
-	# 2) brakujące – po nazwie kanału (utf8snp), zapis pod nazwą SRP danego kanału
-	snp_matched = 0
-	missing = [n for n in channels if not picon_present(n, dest_dir)]
+	def save_old(target):
+		nonlocal backup
+		if not os.path.lexists(target):
+			return
+		if backup is None:
+			backup = tempfile.mkdtemp(prefix="e2akt-picon-backup-", dir=dest_dir)
+		old = os.path.join(backup, os.path.basename(target))
+		if not os.path.lexists(old):
+			shutil.copy2(target, old, follow_symlinks=False)
+
+	def publish(staged, source, output):
+		target = os.path.join(dest_dir, output + ".png")
+		with open(os.path.join(staged, source + ".png"), "rb") as f:
+			data = f.read()
+		if os.path.isfile(target):
+			with open(target, "rb") as f:
+				if f.read() == data:
+					installed.add(output)
+					return
+		save_old(target)
+		_atomic_write(target, data)
+		installed.add(output)
+
+	# SRP tylko dla usług satelitarnych (identyfikatory IPTV bywają sztuczne).
+	wanted = {v for name, ch in channels.items() if not ch["iptv"] for v in picon_variants(name)}
+	with tempfile.TemporaryDirectory(prefix="e2akt-srp-", dir=dest_dir) as staged:
+		release, got = _download_and_extract("srp", size, style, wanted, staged, progress, "SRP")
+		for name in got:
+			publish(staged, name, name)
+		srp_matched = sum(1 for n in channels if not channels[n]["iptv"] and any(v in got for v in picon_variants(n)))
+
+	# SNP także dla istniejących pikon IPTV oraz znanych zmian nazw SAT.
+	plans = {}
+	name_owners = {}
 	if by_name:
-		mapping = {}
-		targets = [n for n in channels if channels[n]["iptv"] or n in missing]
-		for name in targets:
-			ch = channels[name]
+		for name, ch in channels.items():
 			labels = ch["names"]
+			if not (ch["iptv"] or not picon_present(name, dest_dir) or any(known_logo(label) for label in labels)):
+				continue
+			identities = {source_identity(label) for label in labels} - {""}
+			if ch["iptv"] and len(identities) != 1:
+				conflicts.add(name)
+				continue
+			candidates = list(dict.fromkeys(v for label in labels for v in (
+				iptv_source_names(label) if ch["iptv"] or known_logo(label) else snp_candidates(label))))
+			if not candidates:
+				continue
+			outputs = [name]
 			if ch["iptv"]:
-				keys = {tuple(iptv_source_names(label)) for label in labels}
-				if len(keys) != 1 or not next(iter(keys)):
-					continue  # konflikt nazw: nie zgaduj
-				candidates = next(iter(keys))
-				outputs = [name] + [v for label in labels for v in snp_candidates(label)]
-			else:
-				candidates = [v for label in labels for v in snp_candidates(label)]
-				outputs = [name]
-			for candidate in candidates:
+				outputs += [v for label in labels for v in snp_candidates(label)]
+			outputs = list(dict.fromkeys(outputs))
+			plans[name] = (candidates, outputs, identities)
+			for output in outputs:
+				name_owners.setdefault(output, set()).update(identities or {name})
+
+	snp_matched = 0
+	if plans:
+		candidates = {v for plan in plans.values() for v in plan[0]}
+		with tempfile.TemporaryDirectory(prefix="e2akt-snp-", dir=dest_dir) as staged:
+			_, got = _download_and_extract("utf8snp", size, style, candidates, staged, progress, "po nazwie")
+			for name, (candidates, outputs, identities) in plans.items():
+				source = next((v for v in candidates if v in got), None)
+				if source is None:
+					if channels[name]["iptv"]:
+						conflicts.add(name)  # stary plik nie oznacza potwierdzonego logo
+					continue
+				if any(len(name_owners[o]) > 1 for o in outputs):
+					conflicts.add(name)
+					continue
 				for output in outputs:
-					if output not in mapping.setdefault(candidate, []):
-						mapping[candidate].append(output)
-		if mapping:
-			# Najpierw pobierz do katalogu tymczasowego; zachowaj stare logo.
-			with tempfile.TemporaryDirectory(prefix="e2akt-snp-") as staged:
-				_, by_snp = _download_and_extract("utf8snp", size, style, mapping, staged, progress, "po nazwie")
-				backup = None
-				for output in by_snp:
-					source = os.path.join(staged, output + ".png")
-					target = os.path.join(dest_dir, output + ".png")
-					with open(source, "rb") as f:
-						data = f.read()
-					if os.path.isfile(target):
-						with open(target, "rb") as f:
-							old = f.read()
-						if old != data:
-							if backup is None:
-								backup = tempfile.mkdtemp(prefix="e2akt-picon-backup-", dir=dest_dir)
-							_atomic_write(os.path.join(backup, output + ".png"), old)
-					_atomic_write(target, data)
-				installed |= by_snp
-				snp_matched = sum(1 for n in targets if n in by_snp)
-				if backup:
-					progress("Kopia zmienionych pikon: " + backup)
-		missing = [n for n in channels if not picon_present(n, dest_dir)]
+					publish(staged, source, output)
+				verified.add(name)
+				snp_matched += 1
+
+		# Wspólny SRP z SID=0 zasłania pikony SNP wszystkich różnych kanałów.
+		# Usuwamy tylko wspólny plik po kopii, nigdy plik należący do SAT.
+		for ref, names in owners.items():
+			if not SRP_NAME_RE.fullmatch(ref) or int(ref.split("_")[3], 16) != 0:
+				continue
+			if not names.intersection(verified) or not all(channels[n]["iptv"] for n in names):
+				continue
+			identities = {source_identity(label) for n in names for label in channels[n]["names"]} - {""}
+			if len(identities) < 2:
+				continue
+			target = os.path.join(dest_dir, ref + ".png")
+			if os.path.lexists(target):
+				save_old(target)
+				os.remove(target)
+				progress("Usunięto wspólną pikonę SID=0 (kopia zachowana): " + ref)
 
 	removed = 0
 	if clean:
-		keep = {v for n in channels if SRP_NAME_RE.match(n) for v in picon_variants(n)}
+		keep = set(owners) | set(installed)
 		for fn in os.listdir(dest_dir):
-			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in installed and fn[:-4] not in keep:
-				_silent_remove(os.path.join(dest_dir, fn))
+			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in keep:
+				target = os.path.join(dest_dir, fn)
+				save_old(target)
+				_silent_remove(target)
 				removed += 1
-		missing = [n for n in channels if not picon_present(n, dest_dir)]
 
+	# Nie raportuj samego istnienia starego pliku IPTV jako sukcesu, gdy SNP nie potwierdziło nazwy.
+	missing = [n for n in channels if n in conflicts or not picon_present(n, dest_dir)]
 	report = write_missing_report(report_path or default_report_path(), missing, channels) if missing else None
 	if not missing:
 		_silent_remove(report_path or default_report_path())
+	if backup:
+		progress("Kopia zmienionych pikon: " + backup)
 	return {
 		"channels": len(channels),
 		"matched": len(channels) - len(missing),
@@ -817,6 +884,8 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 		"missing": len(missing),
 		"missing_names": [(channels[n]["names"] or [n])[0] for n in missing[:8]],
 		"report": report,
+		"backup": backup,
+		"conflicts": len(conflicts),
 		"tag": release["tag"],
 		"dest": dest_dir,
 	}
