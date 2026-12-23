@@ -114,3 +114,11 @@ python3 build_ipk.py                           # paczka (wersja z core.VERSION)
 Test na prawdziwym pakiecie pikon: `E2AKT_REAL_PICON_IPK=/ścieżka/do/pakietu.ipk python3 -m unittest discover -s tests`.
 
 **Status:** logika przetestowana na PC (w tym na prawdziwym pakiecie picons/picons); wtyczka nie była jeszcze uruchomiona na fizycznym dekoderze.
+
+## Picon AutoFix (1.3.1)
+
+- W menu **Pikony do listy kanałów**, przy aktywnej opcji **Picon AutoFix: weryfikuj pikony po nazwie**, aktualizator korzysta z SRP dla SAT i SNP dla IPTV, również gdy stary plik już istnieje.
+- Znane aliasy `kanal zero tv` i `canal+ film hd` pochodzą z indeksu picons/picons. Prefiksy IPTV oraz oznaczenia jakości są normalizowane bez dopasowania rozmytego.
+- Kanały z SID=0 otrzymują pikony według nazwy; wspólny błędny plik może zostać przeniesiony do kopii, gdy rozpoznano różne kanały.
+- Kopie zastępowanych plików pozostają w podkatalogu `e2akt-picon-backup-*`. Raport pokazuje również niepotwierdzone dopasowania. Nie zmieniamy referencji, bukietów ani EPG.
+- Źródło: https://github.com/picons/picons/blob/master/build-source/utf8snp.index. Inne źródła wymagają osobnej weryfikacji nazw i licencji.
