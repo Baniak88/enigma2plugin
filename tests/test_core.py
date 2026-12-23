@@ -161,7 +161,7 @@ class ChannelListInstall(unittest.TestCase):
 		self.assertEqual(files, ["bouquets.radio", "bouquets.tv", "lamedb", "settings", "userbouquet.pl.tv"])
 		self.assertEqual(res["bouquets"], 2)
 		self.assertEqual(res["missing"], ["userbouquet.brak.tv"])
-		self.assertEqual(res["channels"], 5)
+		self.assertEqual(res["channels"], 6)
 		self.assertTrue(res["satellites"])
 		self.assertTrue(os.path.isfile(os.path.join(self.tux, "satellites.xml")))
 		with tarfile.open(res["backup"]) as t:
@@ -203,7 +203,7 @@ class Picons(unittest.TestCase):
 			"1_0_1_1B1D_C88_13E_820000_0_0_0",
 		])
 		self.assertEqual(core.picon_variants("4097_0_19_1_2_3_C00000_0_0_0")[-1], "1_0_1_1_2_3_C00000_0_0_0")
-		self.assertEqual(len(core.wanted_picons(self.e2)), 5)
+		self.assertEqual(len(core.wanted_picons(self.e2)), 6)
 
 	def _run(self, mode):
 		ipk = os.path.join(self.tmp, "p.ipk")
@@ -213,7 +213,8 @@ class Picons(unittest.TestCase):
 		data = core.extract_ipk_data(ipk, work)
 		wanted = set()
 		for n in core.wanted_picons(self.e2):
-			wanted.update(core.picon_variants(n))
+			if core.SRP_NAME_RE.match(n):
+				wanted.update(core.picon_variants(n))
 		dest = os.path.join(self.tmp, "picon-" + mode)
 		got = core.extract_matching_picons(data, wanted, dest)
 		self.assertEqual(sorted(got), [
@@ -277,7 +278,7 @@ class Picons(unittest.TestCase):
 	def test_update_picons_srp_only(self):
 		res, calls, _ = self._update(by_name=False)
 		self.assertEqual(calls, ["srp"])
-		self.assertEqual((res["channels"], res["matched"], res["srp"], res["snp"], res["files"], res["removed"], res["missing"]), (5, 4, 4, 0, 4, 1, 1))
+		self.assertEqual((res["channels"], res["matched"], res["srp"], res["snp"], res["files"], res["removed"], res["missing"]), (6, 4, 4, 0, 4, 1, 2))
 		with open(res["report"], encoding="utf-8") as f:
 			report = f.read()
 		self.assertIn("1_0_1_7777_1_1_C00000_0_0_0.png | userbouquet.pl.tv", report)
@@ -287,10 +288,45 @@ class Picons(unittest.TestCase):
 			f.write(LAMEDB)
 		res, calls, dest = self._update(by_name=True)
 		self.assertEqual(calls, ["srp", "utf8snp"])
-		self.assertEqual((res["matched"], res["srp"], res["snp"], res["missing"], res["report"]), (5, 4, 1, 0, None))
+		self.assertEqual((res["matched"], res["srp"], res["snp"], res["missing"]), (5, 4, 1, 1))
 		with open(os.path.join(dest, "1_0_1_7777_1_1_C00000_0_0_0.png"), "rb") as f:
 			self.assertEqual(f.read(), b"PNG-PNEWS")
-		self.assertFalse(os.path.exists(os.path.join(self.tmp, "raport.txt")))
+		self.assertTrue(os.path.exists(os.path.join(self.tmp, "raport.txt")))
+
+	def test_iptv_repairs_existing_and_shared_zero(self):
+		with open(os.path.join(self.e2, "userbouquet.pl.tv"), "w", encoding="utf-8") as f:
+			f.write("#NAME PL\n"
+				"#SERVICE 4097:0:1:107D:1:CE2:0:0:0:0:http%3a//example/a:PL| CANAL+ FILM FHD\n"
+				"#SERVICE 4097:0:1:0:0:0:0:0:0:0:http%3a//example/b:PL| Kanał Zero HD\n"
+				"#SERVICE 4097:0:1:0:0:0:0:0:0:0:http%3a//example/c:PL| Eleven Sports 1 HD\n")
+		dest = os.path.join(self.tmp, "picon")
+		os.makedirs(dest)
+		wrong = "4097_0_1_107D_1_CE2_0_0_0_0"
+		shared = "4097_0_1_0_0_0_0_0_0_0"
+		for name in (wrong, shared):
+			with open(os.path.join(dest, name + ".png"), "wb") as f:
+				f.write(b"wrong")
+		logos = {"canal+ film hd": b"FILM", "kanal zero tv": b"ZERO", "eleven sports 1": b"ELEVEN"}
+		def extract(kind, size, style, wanted, out, progress, label):
+			got = set(wanted) & set(logos) if kind == "utf8snp" else set()
+			for name in got:
+				with open(os.path.join(out, name + ".png"), "wb") as f:
+					f.write(logos[name])
+			return {"tag": "test"}, got
+		from unittest.mock import patch
+		with patch.object(core, "_download_and_extract", extract):
+			result = core.update_picons(dest, "220x132-190x102", "light.on.transparent", e2dir=self.e2,
+				report_path=os.path.join(self.tmp, "report.txt"))
+		self.assertEqual(result["matched"], 3)
+		self.assertFalse(os.path.exists(os.path.join(dest, shared + ".png")))
+		with open(os.path.join(dest, wrong + ".png"), "rb") as f:
+			self.assertEqual(f.read(), b"FILM")
+		with open(os.path.join(result["backup"], wrong + ".png"), "rb") as f:
+			self.assertEqual(f.read(), b"wrong")
+		for label, logo in (("PL| Kanał Zero HD", b"ZERO"), ("PL| Eleven Sports 1 HD", b"ELEVEN")):
+			with open(os.path.join(dest, core.snp_candidates(label)[0] + ".png"), "rb") as f:
+				self.assertEqual(f.read(), logo)
+
 
 	def test_snp_names(self):
 		self.assertEqual(core.snp_candidates("Polsat News HD"), ["polsat news hd", "polsatnewshd", "polsat news", "polsatnews"])
