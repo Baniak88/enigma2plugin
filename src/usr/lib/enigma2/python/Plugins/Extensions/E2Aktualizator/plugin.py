@@ -437,8 +437,12 @@ class E2Aktualizator(SourceCheck, Screen):
 		configfile.save()
 		self.markInstalled("picony", res["tag"][:10], res["tag"][:10])
 		self.setStatus("Pikony: %d z %d kanałów" % (res["matched"], res["channels"]))
-		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopełnione po nazwie: %d" % (
+		text = "Pikony %s zapisane w %s\nKanały z pikoną: %d z %d\n• po numerze usługi: %d\n• dopasowane po nazwie: %d" % (
 			res["tag"][:10], res["dest"], res["matched"], res["channels"], res["srp"], res["snp"])
+		if res.get("conflicts"):
+			text += "\nNiepotwierdzone dopasowania IPTV: %d" % res["conflicts"]
+		if res.get("backup"):
+			text += "\nKopia poprzednich pikon: %s" % res["backup"]
 		if res["removed"]:
 			text += "\nUsunięto nieużywanych: %d" % res["removed"]
 		if res["missing"]:
@@ -565,7 +569,7 @@ class E2AktSettings(ConfigListScreen, Screen):
 				"220×132 dla skórek Full HD. 100×60 zajmuje najmniej miejsca."),
 			getConfigListEntry("Styl pikon", cfg.picon_style,
 				"Jasne logo pasuje do ciemnych skórek, np. TvSat. Ciemne logo do jasnych."),
-			getConfigListEntry("Dopełniaj pikony po nazwie kanału", cfg.picon_snp,
+			getConfigListEntry("Picon AutoFix: weryfikuj pikony po nazwie", cfg.picon_snp,
 				"Gdy nie ma pikony dla numeru usługi, wtyczka szuka logo po nazwie kanału. Wymaga drugiego pobrania."),
 			getConfigListEntry("Usuwaj pikony spoza listy", cfg.picon_clean,
 				"Kasuje pikony kanałów, których nie ma w bukietach. Pikony zapisane pod nazwą kanału zostają."),
