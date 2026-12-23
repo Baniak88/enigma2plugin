@@ -23,7 +23,7 @@ import unicodedata
 import zipfile
 from urllib.request import Request, urlopen
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 UA = "Mozilla/5.0 (Linux; Enigma2) E2Aktualizator/" + VERSION
 
 E2_DIR = "/etc/enigma2"
@@ -462,20 +462,31 @@ def bouquet_channels(e2dir=E2_DIR):
 				continue
 			ref = m.group(1)
 			name = picon_name(ref)
+			fields = ref.split(":", 11)
+			iptv = len(fields) >= 12 and fields[0] in ("4097", "5001", "5002", "8193") and fields[1] == "0"
 			if not name:
-				continue
-			entry = channels.setdefault(name, {"names": [], "ref": ref.split(":http")[0][:60], "bouquet": os.path.basename(path)})
-			fields = ref.split(":")
-			if len(fields) > 10 and fields[-1].strip() and not fields[-1].startswith("http"):
-				entry["names"].append(fields[-1].strip())
+				if not iptv:
+					continue
+				label = fields[11].strip()
+				if i + 1 < len(lines) and lines[i + 1].startswith("#DESCRIPTION"):
+					label = lines[i + 1][12:].strip(": ")
+				candidates = snp_candidates(label)
+				if not candidates:
+					continue
+				name = candidates[0]
+			entry = channels.setdefault(name, {"names": [], "ref": ":".join(fields[:10]), "bouquet": os.path.basename(path), "iptv": iptv})
+			entry["iptv"] = entry["iptv"] or iptv
+			if len(fields) > 11 and fields[11].strip():
+				entry["names"].append(fields[11].strip())
 			if i + 1 < len(lines) and lines[i + 1].startswith("#DESCRIPTION"):
 				entry["names"].append(lines[i + 1][12:].strip(": ").strip())
 			if lamedb is None:
 				lamedb = lamedb_names(e2dir)
-			f = name.split("_")
-			key = (int(f[3], 16), int(f[4], 16), int(f[5], 16), int(f[6], 16))
-			if key in lamedb:
-				entry["names"].append(lamedb[key])
+			if not iptv:
+				f = name.split("_")
+				key = (int(f[3], 16), int(f[4], 16), int(f[5], 16), int(f[6], 16))
+				if key in lamedb:
+					entry["names"].append(lamedb[key])
 	for entry in channels.values():
 		entry["names"] = [n for n in dict.fromkeys(entry["names"]) if n]
 	return channels
@@ -496,8 +507,20 @@ def snp_candidates(service_name):
 	return [x for x in dict.fromkeys(out) if x]
 
 
+def iptv_source_names(label):
+	"""Usuń wyłącznie znane prefiksy i znaczniki jakości, nie numery kanałów."""
+	label = unicodedata.normalize("NFKC", label)
+	label = re.sub(r"^\s*(?:[A-Z]{2}(?:[- ]VIP)?|PLAY\+|4K)\s*\|\s*", "", label, flags=re.I)
+	label = re.sub(r"(?:\s+(?:FHD|UHD|HD|SD|4K(?:/UHD|\+)?|UHD/4K|RAW|HEVC|H265)|\s+\(NA\))+$", "", label, flags=re.I).strip()
+	key = re.sub(r"[^a-z0-9]", "", label.lower().replace("ł", "l"))
+	if key in ("kanalzero", "kanalzerotv"):
+		return ["kanal zero tv"]
+	return snp_candidates(label)
+
+
 def picon_present(name, dest_dir):
-	return any(os.path.exists(os.path.join(dest_dir, v + ".png")) for v in picon_variants(name))
+	variants = picon_variants(name) if SRP_NAME_RE.match(name) else [name]
+	return any(os.path.isfile(os.path.join(dest_dir, v + ".png")) for v in variants)
 
 
 def find_picon_release(size, style, kind="srp"):
@@ -721,31 +744,62 @@ def update_picons(dest_dir, size, style, clean=False, progress=_noop, e2dir=E2_D
 	# 1) pikony SRP – po numerze usługi
 	wanted = set()
 	for name in channels:
-		wanted.update(picon_variants(name))
+		if not channels[name]["iptv"]:
+			wanted.update(picon_variants(name))
 	release, installed = _download_and_extract("srp", size, style, wanted, dest_dir, progress, "SRP")
-	srp_matched = sum(1 for n in channels if any(v in installed for v in picon_variants(n)))
+	srp_matched = sum(1 for n in channels if not channels[n]["iptv"] and any(v in installed for v in picon_variants(n)))
 
 	# 2) brakujące – po nazwie kanału (utf8snp), zapis pod nazwą SRP danego kanału
 	snp_matched = 0
 	missing = [n for n in channels if not picon_present(n, dest_dir)]
-	if by_name and missing:
+	if by_name:
 		mapping = {}
-		for name in missing:
-			for service_name in channels[name]["names"]:
-				for candidate in snp_candidates(service_name):
-					mapping.setdefault(candidate, [])
-					if name not in mapping[candidate]:
-						mapping[candidate].append(name)
+		targets = [n for n in channels if channels[n]["iptv"] or n in missing]
+		for name in targets:
+			ch = channels[name]
+			labels = ch["names"]
+			if ch["iptv"]:
+				keys = {tuple(iptv_source_names(label)) for label in labels}
+				if len(keys) != 1 or not next(iter(keys)):
+					continue  # konflikt nazw: nie zgaduj
+				candidates = next(iter(keys))
+				outputs = [name] + [v for label in labels for v in snp_candidates(label)]
+			else:
+				candidates = [v for label in labels for v in snp_candidates(label)]
+				outputs = [name]
+			for candidate in candidates:
+				for output in outputs:
+					if output not in mapping.setdefault(candidate, []):
+						mapping[candidate].append(output)
 		if mapping:
-			_, by_snp = _download_and_extract("utf8snp", size, style, mapping, dest_dir, progress, "po nazwie")
-			installed |= by_snp
-			snp_matched = len(by_snp)
+			# Najpierw pobierz do katalogu tymczasowego; zachowaj stare logo.
+			with tempfile.TemporaryDirectory(prefix="e2akt-snp-") as staged:
+				_, by_snp = _download_and_extract("utf8snp", size, style, mapping, staged, progress, "po nazwie")
+				backup = None
+				for output in by_snp:
+					source = os.path.join(staged, output + ".png")
+					target = os.path.join(dest_dir, output + ".png")
+					with open(source, "rb") as f:
+						data = f.read()
+					if os.path.isfile(target):
+						with open(target, "rb") as f:
+							old = f.read()
+						if old != data:
+							if backup is None:
+								backup = tempfile.mkdtemp(prefix="e2akt-picon-backup-", dir=dest_dir)
+							_atomic_write(os.path.join(backup, output + ".png"), old)
+					_atomic_write(target, data)
+				installed |= by_snp
+				snp_matched = sum(1 for n in targets if n in by_snp)
+				if backup:
+					progress("Kopia zmienionych pikon: " + backup)
 		missing = [n for n in channels if not picon_present(n, dest_dir)]
 
 	removed = 0
 	if clean:
+		keep = {v for n in channels if SRP_NAME_RE.match(n) for v in picon_variants(n)}
 		for fn in os.listdir(dest_dir):
-			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in installed:
+			if fn.endswith(".png") and SRP_NAME_RE.match(fn[:-4]) and fn[:-4] not in installed and fn[:-4] not in keep:
 				_silent_remove(os.path.join(dest_dir, fn))
 				removed += 1
 		missing = [n for n in channels if not picon_present(n, dest_dir)]
